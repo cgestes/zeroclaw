@@ -51,6 +51,7 @@ pub mod cron;
 pub mod daemon;
 pub mod doctor;
 pub mod enroll;
+pub mod file_watch;
 pub use zeroclaw_infra::health;
 pub mod heartbeat;
 pub use zeroclaw_kernel::hooks;
