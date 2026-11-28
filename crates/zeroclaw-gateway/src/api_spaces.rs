@@ -131,7 +131,11 @@ fn error_response(e: &SpaceError) -> Response {
         SpaceError::InvalidPath(_) | SpaceError::InvalidChangeId(_) | SpaceError::Invalid(_) => {
             StatusCode::BAD_REQUEST
         }
-        SpaceError::NotFound(_) => StatusCode::NOT_FOUND,
+        SpaceError::Absent { .. } => StatusCode::NOT_FOUND,
+        // Not "no such file": a client must never take these for a free path.
+        SpaceError::UnknownCommit(_) | SpaceError::NotAFile { .. } => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         SpaceError::DiskFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
         SpaceError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         SpaceError::NotARepo(_) => StatusCode::CONFLICT,
@@ -146,7 +150,13 @@ fn error_response(e: &SpaceError) -> Response {
             "spaces: request failed"
         );
     }
-    (status, Json(json!({ "error": e.to_string() }))).into_response()
+    let mut response = (status, Json(json!({ "error": e.to_string() }))).into_response();
+    if let SpaceError::Absent { commit, .. } = e
+        && let Err(e) = insert_commit(&mut response, commit)
+    {
+        return error_response(&e);
+    }
+    response
 }
 
 fn not_declared(id: &str) -> Response {
@@ -594,7 +604,10 @@ pub async fn handle_tree(
     }
 }
 
-/// `GET /api/spaces/{id}/file?path=<rel>&at=<commit>`: raw bytes.
+/// `GET /api/spaces/{id}/file?path=<rel>&at=<commit>`: raw bytes, with the
+/// blob (`ETag`) and the commit they were read at (`X-Commit`; HEAD without
+/// `at`). A missing file's 404 carries `X-Commit` too: the commit it is
+/// absent at, so a client can send a new file on it.
 pub async fn handle_file(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -618,10 +631,21 @@ pub async fn handle_file(
     if let Ok(v) = HeaderValue::from_str(&format!("\"{}\"", file.blob)) {
         h.insert(header::ETAG, v);
     }
-    if let Ok(v) = HeaderValue::from_str(&file.commit) {
-        h.insert("x-commit", v);
+    if let Err(e) = insert_commit(&mut response, &file.commit) {
+        return error_response(&e);
     }
     response
+}
+
+/// `X-Commit`: the commit a file was read at, or found absent at.
+fn insert_commit(response: &mut Response, commit: &str) -> Result<(), SpaceError> {
+    let value = HeaderValue::from_str(commit).map_err(|e| {
+        SpaceError::Io(std::io::Error::other(format!(
+            "commit '{commit}' is not a header value: {e}"
+        )))
+    })?;
+    response.headers_mut().insert("x-commit", value);
+    Ok(())
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -974,6 +998,32 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, vec![0u8, 1, 2]);
 
+        // A missing file names the commit it is absent at, to base a new file
+        // on, whether or not the commit was asked for. An unknown commit or a
+        // folder is not "missing": no commit, and not a 404.
+        let (s, h, _) = call(&app, get_req("/api/spaces/home/file?path=car/missing.md")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(h["x-commit"], new_head.as_str());
+        let (s, h, _) = call(
+            &app,
+            get_req(&format!(
+                "/api/spaces/home/file?path=car/missing.md&at={head}"
+            )),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(h["x-commit"], head.as_str());
+        let (s, h, _) = call(
+            &app,
+            get_req("/api/spaces/home/file?path=car/README.md&at=0123456789abcdef0123456789abcdef01234567"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!h.contains_key("x-commit"));
+        let (s, h, _) = call(&app, get_req("/api/spaces/home/file?path=car")).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!h.contains_key("x-commit"));
+
         let (s, _, b) = call(
             &app,
             get_req(&format!("/api/spaces/home/changes?since={head}")),
@@ -1222,8 +1272,22 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            status(SpaceError::NotFound("a".into())),
+            status(SpaceError::UnknownCommit("a".into())),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            status(SpaceError::Absent {
+                path: "a".into(),
+                commit: "c".into()
+            }),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(SpaceError::NotAFile {
+                path: "a".into(),
+                why: "it is a folder".into()
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
             status(SpaceError::DiskFull {

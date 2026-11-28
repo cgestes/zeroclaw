@@ -634,3 +634,121 @@ fn overlapping_text_conflict_returns_addressable_shas_for_all_three_versions() {
         b"- [ ] almond milk\n"
     );
 }
+
+#[test]
+fn a_read_tells_a_missing_file_from_a_path_that_cannot_be_a_file() {
+    let f = Fixture::new();
+    let head = f.head();
+    let s = f.space();
+    match s.read("./car//missing.md", None) {
+        Err(Error::Absent { path, commit }) => {
+            assert_eq!(path, "car/missing.md", "the path as looked up");
+            assert_eq!(commit, head, "the commit it is absent at");
+        }
+        other => panic!("{other:?}"),
+    }
+    for (bad, why) in [
+        ("car", "it is a folder"),
+        ("car/README.md/x.md", "'car/README.md' is a file"),
+        ("Car/readme.md", "'car' differs from it only by case"),
+        (
+            "car/readme.md",
+            "'car/README.md' differs from it only by case",
+        ),
+    ] {
+        match s.read(bad, None) {
+            Err(Error::NotAFile { why: w, .. }) => assert_eq!(w, why, "{bad}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        s.read(
+            "car/README.md",
+            Some("0123456789abcdef0123456789abcdef01234567")
+        ),
+        Err(Error::UnknownCommit(_))
+    ));
+}
+
+#[test]
+fn a_submodule_is_neither_listed_nor_read() {
+    let f = Fixture::new();
+    let sha = f.head();
+    // An uninitialised submodule: its folder exists and is empty.
+    std::fs::create_dir_all(f.top.join(SPACE).join("vendor/lib")).expect("mkdir");
+    git(
+        &f.top,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},{SPACE}/vendor/lib"),
+        ],
+    );
+    git(&f.top, &["commit", "-qm", "submodule"]);
+    let s = f.space();
+    let tree = s.tree().expect("tree");
+    assert!(!tree.files.iter().any(|file| file.path == "vendor/lib"));
+    assert!(matches!(
+        s.read("vendor/lib", None),
+        Err(Error::NotAFile { .. })
+    ));
+}
+
+#[test]
+fn a_file_never_replaces_a_folder_or_sits_under_a_file() {
+    let f = Fixture::new();
+    let base = f.head();
+    let edits: [&[(&str, Option<&str>)]; 4] = [
+        &[("car", Some("x"))],
+        &[("car/README.md/x.md", Some("x"))],
+        &[("Car/readme.md", Some("x"))],
+        &[("trip", Some("a")), ("trip/june.md", Some("b"))],
+    ];
+    for (i, edits) in edits.into_iter().enumerate() {
+        let err = f
+            .space()
+            .commit(&request(&format!("change-04{i:02}"), Some(&base), edits))
+            .expect_err("refused");
+        assert!(matches!(err, Error::NotAFile { .. }), "{edits:?}: {err}");
+    }
+    assert_eq!(f.head(), base, "nothing was committed");
+    assert!(f.disk("car/README.md").starts_with("# Car"));
+}
+
+#[test]
+fn a_file_that_meets_a_new_folder_or_file_at_head_is_kept_as_a_copy() {
+    let f = Fixture::new();
+    let base = f.head();
+    // Meanwhile the agent makes `trips/` a folder and `ideas.md` a file.
+    std::fs::create_dir_all(f.top.join(SPACE).join("trips")).expect("mkdir");
+    f.agent_writes("trips/june.md", "# June\n");
+    f.agent_writes("ideas.md", "# Ideas\n");
+    f.space().snapshot(None).expect("snapshot");
+    // The phone, still at `base`, creates a file `trips`, a file under
+    // `ideas.md`, and `Ideas.MD`, which differs from it only by case.
+    let r = f
+        .space()
+        .commit(&request(
+            "change-0420",
+            Some(&base),
+            &[
+                ("trips", Some("plans\n")),
+                ("ideas.md/more.md", Some("more\n")),
+                ("Ideas.MD", Some("upper\n")),
+            ],
+        ))
+        .expect("commit");
+    assert_eq!(f.disk("trips/june.md"), "# June\n", "the folder stays");
+    assert_eq!(f.disk("ideas.md"), "# Ideas\n", "the file stays");
+    let copies: Vec<String> = r.conflicts.iter().filter_map(|c| c.copy.clone()).collect();
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    let texts: Vec<String> = copies.iter().map(|c| f.disk(c)).collect();
+    for text in ["plans\n", "more\n", "upper\n"] {
+        assert!(texts.contains(&text.to_string()), "{text:?} in {texts:?}");
+    }
+    assert!(
+        copies.iter().any(|c| c.starts_with("ideas.md-more")),
+        "beside the file: {copies:?}"
+    );
+}

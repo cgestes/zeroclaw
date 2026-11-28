@@ -160,6 +160,63 @@ pub(crate) fn merge(
         }
     }
 
+    // A file can't replace a folder or sit under a file: the index would
+    // drop the other side without a word. Such an incoming file is kept as a
+    // copy beside it instead.
+    let removed: BTreeSet<&str> = updates
+        .iter()
+        .filter(|(_, e)| e.is_none())
+        .map(|(p, _)| p.as_str())
+        .collect();
+    let mut present: BTreeSet<String> = head_tree
+        .keys()
+        .filter(|k| !removed.contains(k.as_str()))
+        .cloned()
+        .chain(
+            updates
+                .iter()
+                .filter(|(_, e)| e.is_some())
+                .map(|(p, _)| p.clone()),
+        )
+        .collect();
+    for (path, entry) in &mut updates {
+        if entry.is_none() {
+            continue;
+        }
+        let under = format!("{path}/");
+        let folder = present
+            .range(under.clone()..)
+            .next()
+            .is_some_and(|k| k.starts_with(&under));
+        let file_above = path
+            .match_indices('/')
+            .map(|(i, _)| &path[..i])
+            .find(|p| present.contains(*p))
+            .map(str::to_string);
+        let new = !head_tree.contains_key(path.as_str());
+        if !folder && file_above.is_none() && !(new && differs_by_case(&present, path)) {
+            continue;
+        }
+        // Under a file, the copy goes beside that file: `a.md/b.md` → `a.md-b.md`.
+        let target = match &file_above {
+            Some(above) => format!("{above}-{}", path[above.len() + 1..].replace('/', "-")),
+            None => path.clone(),
+        };
+        let copy = copy_path(&target, &author.name, &when, &taken);
+        taken.insert(copy.clone());
+        present.remove(path.as_str());
+        present.insert(copy.clone());
+        conflicts.push(Conflict {
+            path: path.strip_prefix(strip).unwrap_or(path).to_string(),
+            kind: ConflictKind::Copy,
+            copy: Some(copy.strip_prefix(strip).unwrap_or(&copy).to_string()),
+            base: None,
+            head: None,
+            client_commit: None,
+        });
+        *path = copy;
+    }
+
     let index = TempIndex::new(git_dir);
     let ig = git.with_index(index.path());
     ig.run(&["read-tree", head])?;
@@ -167,6 +224,19 @@ pub(crate) fn merge(
     let tree = ig.line(&["write-tree"])?;
     let commit = git.commit_tree(&tree, &[head, incoming], message, author)?;
     Ok(Merged { commit, conflicts })
+}
+
+/// Another path in `present` that is `path` up to the case of one of its
+/// names: on macOS the two would be one file.
+fn differs_by_case(present: &BTreeSet<String>, path: &str) -> bool {
+    present.iter().any(|other| {
+        other != path
+            && other
+                .split('/')
+                .zip(path.split('/'))
+                .find(|(a, b)| a != b)
+                .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
+    })
 }
 
 fn mergeable(git: &Git, path: &str, o: &Entry, t: &Entry) -> Result<bool, Error> {

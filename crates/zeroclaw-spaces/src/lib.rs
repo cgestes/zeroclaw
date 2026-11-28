@@ -46,8 +46,16 @@ pub enum Error {
     InvalidPath(String),
     #[error("invalid change id '{0}': use 8-64 characters from [A-Za-z0-9_-]")]
     InvalidChangeId(String),
-    #[error("'{0}' not found")]
-    NotFound(String),
+    #[error("commit '{0}' not found")]
+    UnknownCommit(String),
+    /// The file is not in the commit it was looked up at; a client creating
+    /// it sends it on `commit`.
+    #[error("'{path}' is not in commit {commit}")]
+    Absent { path: String, commit: String },
+    /// Something in the way keeps `path` from being a file: a folder or a
+    /// submodule at it, a file above it, or a name that differs only by case.
+    #[error("'{path}' can't be a file: {why}")]
+    NotAFile { path: String, why: String },
     #[error("disk space low: {available} bytes free, {needed} needed")]
     DiskFull { available: u64, needed: u64 },
     #[error("files under '{0}' kept changing during the write; try again")]
@@ -776,6 +784,62 @@ impl Space {
             .and_then(|r| r.strip_prefix('/'))
     }
 
+    /// What keeps repo path `full` from being a file at `commit`: a folder or
+    /// a submodule at it, a file above it, or an entry whose name differs
+    /// from it only by case (they would be one file on macOS). `None` when
+    /// it is a file there, or when it is free.
+    fn obstacle(&self, commit: &str, full: &str) -> Result<Option<String>> {
+        let git = &self.repo.git;
+        let parts: Vec<&str> = full.split('/').collect();
+        let parents: Vec<String> = (1..parts.len()).map(|i| parts[..i].join("/")).collect();
+        let mut asked = parents.clone();
+        asked.push(full.to_string());
+        let found = git::ls_entries(git, commit, &asked)?;
+        let shown = |p: &str| self.relative(p).unwrap_or(p).to_string();
+        if let Some(parent) = parents
+            .iter()
+            .find(|p| found.get(*p).is_some_and(|e| e.mode != git::TREE_MODE))
+        {
+            return Ok(Some(format!("'{}' is a file", shown(parent))));
+        }
+        match found.get(full).map(|e| e.mode.as_str()) {
+            Some(git::TREE_MODE) => return Ok(Some("it is a folder".into())),
+            Some(git::GITLINK_MODE) => return Ok(Some("it is a submodule".into())),
+            Some(_) => return Ok(None),
+            None => {}
+        }
+        // Absent: look for a name that differs only by case, level by level
+        // below the space's own folder.
+        let first = if self.prefix.is_empty() {
+            0
+        } else {
+            self.prefix.split('/').count()
+        };
+        for level in first..parts.len() {
+            let dir = parts[..level].join("/");
+            let listing = if dir.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("{dir}/")]
+            };
+            let children = git::ls_entries(git, commit, &listing)?;
+            let want = parts[..=level].join("/");
+            if let Some(other) = children
+                .keys()
+                .find(|k| **k != want && k.to_lowercase() == want.to_lowercase())
+            {
+                return Ok(Some(format!(
+                    "'{}' differs from it only by case",
+                    shown(other)
+                )));
+            }
+            if !children.contains_key(&want) {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
     fn full(&self, rel: &str) -> Result<String> {
         let clean = validate(rel)?;
         Ok(if self.prefix.is_empty() {
@@ -829,6 +893,7 @@ impl Space {
         let sizes = self.sizes(&head)?;
         let files = entries
             .into_iter()
+            .filter(|(_, e)| e.mode != git::GITLINK_MODE)
             .filter_map(|(path, e)| {
                 let rel = self.relative(&path)?.to_string();
                 let size = sizes.get(&path).copied().unwrap_or(0);
@@ -866,13 +931,26 @@ impl Space {
                 .repo
                 .git
                 .resolve(&format!("{c}^{{commit}}"))?
-                .ok_or_else(|| Error::NotFound(c.to_string()))?,
+                .ok_or_else(|| Error::UnknownCommit(c.to_string()))?,
             None => self.fresh()?,
         };
         let entries = git::ls_tree(&self.repo.git, &commit, std::slice::from_ref(&full))?;
-        let entry = entries
-            .get(&full)
-            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        let rel = self.relative(&full).unwrap_or(&full).to_string();
+        let entry = match entries.get(&full) {
+            Some(e) if e.mode == git::GITLINK_MODE => {
+                return Err(Error::NotAFile {
+                    path: rel,
+                    why: "it is a submodule".into(),
+                });
+            }
+            Some(e) => e,
+            None => {
+                return Err(match self.obstacle(&commit, &full)? {
+                    Some(why) => Error::NotAFile { path: rel, why },
+                    None => Error::Absent { path: rel, commit },
+                });
+            }
+        };
         Ok(File {
             path: rel.to_string(),
             blob: entry.id.clone(),
@@ -973,6 +1051,30 @@ impl Space {
                     Some(b) => git.resolve(&format!("{b}^{{commit}}"))?,
                     None => None,
                 };
+                // A file can't replace a folder or sit under a file: the
+                // index would drop the other side without a word.
+                for (full, content) in &edits {
+                    if content.is_none() {
+                        continue;
+                    }
+                    let rel = self.relative(full).unwrap_or(full).to_string();
+                    let clash = edits.iter().find(|(other, c)| {
+                        c.is_some()
+                            && (other.starts_with(&format!("{full}/"))
+                                || full.starts_with(&format!("{other}/")))
+                    });
+                    let why = match (clash, &base) {
+                        (Some((other, _)), _) => Some(format!(
+                            "this commit also writes '{}'",
+                            self.relative(other).unwrap_or(other)
+                        )),
+                        (None, Some(b)) => self.obstacle(b, full)?,
+                        (None, None) => None,
+                    };
+                    if let Some(why) = why {
+                        return Err(Error::NotAFile { path: rel, why });
+                    }
+                }
                 let index = TempIndex::new(&self.repo.git_dir);
                 let ig = git.with_index(index.path());
                 let modes = match &base {

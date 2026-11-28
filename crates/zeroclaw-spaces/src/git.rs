@@ -309,10 +309,34 @@ pub(crate) struct Entry {
 
 /// `ls-tree -r -z` of `paths` (repository-relative, taken literally; empty
 /// for the whole tree) in `treeish`, keyed by path.
+/// Git's mode for a folder and for a submodule.
+pub(crate) const TREE_MODE: &str = "040000";
+pub(crate) const GITLINK_MODE: &str = "160000";
+
+/// Every file under `paths` (the whole tree when empty), recursively.
 pub(crate) fn ls_tree(
     git: &Git,
     treeish: &str,
     paths: &[String],
+) -> Result<std::collections::BTreeMap<String, Entry>, Error> {
+    ls(git, treeish, paths, true)
+}
+
+/// The entries at `paths` themselves, folders included and not listed into
+/// (a path ending in `/` lists that folder's direct children).
+pub(crate) fn ls_entries(
+    git: &Git,
+    treeish: &str,
+    paths: &[String],
+) -> Result<std::collections::BTreeMap<String, Entry>, Error> {
+    ls(git, treeish, paths, false)
+}
+
+fn ls(
+    git: &Git,
+    treeish: &str,
+    paths: &[String],
+    recursive: bool,
 ) -> Result<std::collections::BTreeMap<String, Entry>, Error> {
     let mut out = std::collections::BTreeMap::new();
     let whole = [Vec::new()];
@@ -325,7 +349,10 @@ pub(crate) fn ls_tree(
             .collect()
     };
     for specs in chunks {
-        let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", treeish, "--"];
+        let mut args = vec!["ls-tree", "-z", "--full-tree", treeish, "--"];
+        if recursive {
+            args.insert(1, "-r");
+        }
         args.extend(specs.iter().map(String::as_str));
         for rec in records(&git.run(&args)?) {
             // "<mode> <type> <id>\t<path>"
