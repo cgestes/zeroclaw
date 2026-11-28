@@ -653,6 +653,69 @@ impl Repo {
     }
 }
 
+/// Ensure `dir` exists as a git-backed space with at least one commit,
+/// seeding starter `README.md` and `reminders.md` files if absent (never
+/// overwriting existing files). Returns the space's `HEAD` commit SHA.
+pub fn init_space(dir: &Path, title: &str, author: &Author) -> Result<String> {
+    // Strip trailing `.` components so `create_dir_all` never fails with ENOENT
+    // when a caller passes `<workspace>/.`.
+    let clean_dir: PathBuf = dir
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let dir = if clean_dir.as_os_str().is_empty() {
+        dir
+    } else {
+        clean_dir.as_path()
+    };
+    std::fs::create_dir_all(dir)?;
+    // Only reuse an existing repo rooted at `dir` itself; never silently attach
+    // a newly created space to an unrelated enclosing git repository.
+    if dir.join(".git").exists()
+        && let Ok(existing) = Space::open(dir)
+    {
+        return existing.head();
+    }
+    let git = Git::new(dir);
+    git.run(&["init", "-q", "-b", "main"])?;
+    let display = if title.trim().is_empty() {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Space")
+    } else {
+        title.trim()
+    };
+    let readme = dir.join("README.md");
+    if !readme.exists() {
+        std::fs::write(
+            &readme,
+            format!("# {display}\n\nTopics, procedures, and notes for {display}.\n"),
+        )?;
+    }
+    let reminders = dir.join("reminders.md");
+    if !reminders.exists() {
+        std::fs::write(
+            &reminders,
+            "# Reminders\n\n| ID | What | Deadline | Status | Recurrence | Deliver to | Last ping | Next ping | Notes |\n|---|---|---|---|---|---|---|---|---|\n",
+        )?;
+    }
+    git.run(&["add", "-A"])?;
+    let env = [
+        ("GIT_AUTHOR_NAME", author.name.as_str()),
+        ("GIT_AUTHOR_EMAIL", author.email.as_str()),
+    ];
+    let msg = format!("Initialize space {display}");
+    let out = git.output(&["commit", "-q", "-m", &msg], None, &env, None)?;
+    if out.code != 0 {
+        return Err(Error::Git {
+            args: "commit".into(),
+            code: out.code,
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Space::open(dir)?.head()
+}
+
 /// A folder of a [`Repo`] that clients sync.
 #[derive(Clone, Debug)]
 pub struct Space {

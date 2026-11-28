@@ -2903,7 +2903,14 @@ pub async fn run_gateway_with_plugin_webhooks(
     // control-plane body limit like the upload route does. The event stream
     // only needs its headers within the timeout.
     let spaces_router: Router = Router::new()
-        .route("/api/spaces", get(api_spaces::handle_list))
+        .route(
+            "/api/spaces",
+            get(api_spaces::handle_list).post(api_spaces::handle_create),
+        )
+        .route(
+            "/api/spaces/{id}",
+            axum::routing::patch(api_spaces::handle_update).delete(api_spaces::handle_delete),
+        )
         .route("/api/spaces/{id}/tree", get(api_spaces::handle_tree))
         .route("/api/spaces/{id}/file", get(api_spaces::handle_file))
         .route("/api/spaces/{id}/changes", get(api_spaces::handle_changes))

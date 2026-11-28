@@ -469,7 +469,7 @@ pub(crate) async fn persist_and_swap(
 }
 
 #[allow(clippy::result_large_err)]
-async fn persist_and_swap_retaining(
+pub(crate) async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
     new_config: zeroclaw_config::schema::Config,

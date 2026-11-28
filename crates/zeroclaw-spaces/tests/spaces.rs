@@ -558,6 +558,39 @@ fn uncommitted_edits_are_authored_by_the_owning_agent_and_others_by_external() {
 }
 
 #[test]
+fn init_space_scaffolds_isolated_repo_and_is_idempotent() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("spaces/climbing");
+    let author = Author::agent("climbing");
+    let head1 = zeroclaw_spaces::init_space(&dir, "Climbing", &author).expect("init space");
+    assert!(!head1.is_empty());
+
+    let space = Space::open(&dir).expect("open initialized space");
+    let tree = space.tree().expect("tree");
+    let paths: Vec<&str> = tree.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["README.md", "reminders.md"]);
+    let readme = space.read("README.md", None).expect("readme");
+    assert!(String::from_utf8_lossy(&readme.bytes).contains("# Climbing"));
+
+    // Calling init_space again is a no-op and preserves HEAD and existing files.
+    let head2 = zeroclaw_spaces::init_space(&dir, "Other Title", &author).expect("re-init");
+    assert_eq!(head1, head2);
+
+    // Even when nested inside an enclosing git repo, init_space creates a
+    // dedicated git repository at `dir` rather than attaching to the parent repo.
+    let nested = dir.join("nested/child-space");
+    let nested_head = zeroclaw_spaces::init_space(&nested, "Child", &author).expect("nested init");
+    assert!(!nested_head.is_empty());
+    assert!(nested.join(".git").exists());
+    let child_space = Space::open(&nested).expect("open nested");
+    assert_eq!(
+        child_space.repo().top(),
+        nested.canonicalize().expect("canon"),
+        "nested space must own its own git root"
+    );
+}
+
+#[test]
 fn overlapping_text_conflict_returns_addressable_shas_for_all_three_versions() {
     let f = Fixture::new();
     let base = f.head();

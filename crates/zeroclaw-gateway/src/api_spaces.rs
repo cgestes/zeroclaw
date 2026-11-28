@@ -27,6 +27,9 @@ use zeroclaw_spaces::{Author, CommitRequest, Edit, Error as SpaceError, Space};
 
 use super::AppState;
 use super::api::require_auth;
+use super::api_config;
+use super::principal_gate::{ConfigWriteSet, RequestPrincipal, authorize_config_write};
+use zeroclaw_api::grants::Verb;
 
 /// Largest commit body: a handful of documents and attachments.
 pub const COMMIT_BODY_CEILING_BYTES: usize = 32 * 1024 * 1024;
@@ -38,10 +41,43 @@ pub struct SpaceInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_agent: Option<String>,
     pub title: String,
+    pub enabled: bool,
     /// Current commit; `None` when the folder is not in a git repository.
     pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListSpacesQuery {
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSpaceBody {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Agent alias that owns the space (defaults to `id`; created isolated if missing).
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Read-only review agent alias (defaults to `scribe-<id>`; pass `""` to disable).
+    #[serde(default)]
+    pub review_agent: Option<String>,
+    /// Folder relative to the owning agent's workspace (defaults to `"."`).
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateSpaceBody {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub review_agent: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -147,8 +183,88 @@ async fn open(state: &AppState, headers: &HeaderMap, id: &str) -> Result<Space, 
     open_space(state, id).await
 }
 
-/// `GET /api/spaces`
-pub async fn handle_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// Space IDs must be lowercase slugs (1..=64 chars of `[a-z0-9_-]`, starting
+/// with ASCII alphanumeric) so they are safe as config keys, URL segments, and
+/// directory names across platforms.
+fn is_valid_space_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn validate_agent_alias(alias: &str, field: &str) -> Result<(), Box<Response>> {
+    if !is_valid_space_id(alias) || alias == "default" {
+        return Err(Box::new(bad_request(format!("invalid {field} alias '{alias}'"))));
+    }
+    Ok(())
+}
+
+fn bad_request(msg: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+fn conflict(msg: impl Into<String>) -> Response {
+    (StatusCode::CONFLICT, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+async fn begin_commit(
+    state: &AppState,
+) -> Result<zeroclaw_runtime::live_config_authority::ConfigCommit, Box<Response>> {
+    state.begin_config_commit().await.map_err(|e| {
+        Box::new(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": format!("config commit unavailable: {e}") })),
+            )
+                .into_response(),
+        )
+    })
+}
+
+fn space_info_from(
+    id: &str,
+    space: &zeroclaw_config::schema::SpaceConfig,
+    head: Option<String>,
+    error: Option<String>,
+) -> SpaceInfo {
+    SpaceInfo {
+        id: id.to_string(),
+        agent: space.agent.clone(),
+        review_agent: (!space.review_agent.is_empty()).then(|| space.review_agent.clone()),
+        title: if space.title.is_empty() {
+            id.to_string()
+        } else {
+            space.title.clone()
+        },
+        enabled: space.enabled,
+        head,
+        error,
+    }
+}
+
+/// Build an isolated agent template inheriting only provider/profile settings
+/// from an existing enabled agent (zero channels, zero cron jobs, zero bundles).
+fn isolated_agent_template(
+    config: &zeroclaw_config::schema::Config,
+) -> zeroclaw_config::schema::AliasedAgentConfig {
+    let mut cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+    if let Some(donor) = config.agents.values().find(|a| a.enabled) {
+        cfg.model_provider = donor.model_provider.clone();
+        cfg.runtime_profile = donor.runtime_profile.clone();
+        cfg.risk_profile = donor.risk_profile.clone();
+    }
+    cfg
+}
+
+/// `GET /api/spaces?include_archived=false`
+pub async fn handle_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListSpacesQuery>,
+) -> Response {
     if let Err(e) = require_auth(&state, &headers) {
         return e.into_response();
     }
@@ -159,27 +275,21 @@ pub async fn handle_list(State(state): State<AppState>, headers: HeaderMap) -> R
         config
             .spaces
             .iter()
-            .filter(|(_, s)| s.enabled)
+            .filter(|(_, s)| q.include_archived || s.enabled)
             .map(|(id, s)| {
-                let info = SpaceInfo {
-                    id: id.clone(),
-                    agent: s.agent.clone(),
-                    review_agent: (!s.review_agent.is_empty()).then(|| s.review_agent.clone()),
-                    title: if s.title.is_empty() {
-                        id.clone()
-                    } else {
-                        s.title.clone()
-                    },
-                    head: None,
-                    error: None,
-                };
-                (info, ConfiguredSpace::resolve(&config, id))
+                let info = space_info_from(id, s, None, None);
+                let resolved = s.enabled.then(|| ConfiguredSpace::resolve(&config, id)).flatten();
+                (info, resolved)
             })
             .collect()
     };
     declared.sort_by(|a, b| a.0.id.cmp(&b.0.id));
     let mut out = Vec::with_capacity(declared.len());
     for (mut info, configured) in declared {
+        if !info.enabled {
+            out.push(info);
+            continue;
+        }
         let head = match configured {
             Some(configured) => {
                 let events = state.event_tx.clone();
@@ -196,6 +306,276 @@ pub async fn handle_list(State(state): State<AppState>, headers: HeaderMap) -> R
         out.push(info);
     }
     Json(out).into_response()
+}
+
+/// `POST /api/spaces`: create a new isolated space, scaffold its git repo and
+/// dedicated agent(s), and publish the updated config live.
+pub async fn handle_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    Json(body): Json<CreateSpaceBody>,
+) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+    let id = body.id.trim().to_string();
+    if !is_valid_space_id(&id) {
+        return bad_request("invalid space id: use 1-64 lowercase letters, digits, '-' or '_'");
+    }
+    let title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.clone());
+    let agent = body
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.clone());
+    if let Err(resp) = validate_agent_alias(&agent, "agent") {
+        return *resp;
+    }
+    let review_agent = match body.review_agent.as_deref() {
+        Some(raw) => raw.trim().to_string(),
+        None => format!("scribe-{id}"),
+    };
+    if !review_agent.is_empty()
+        && let Err(resp) = validate_agent_alias(&review_agent, "review_agent")
+    {
+        return *resp;
+    }
+    let path = body
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".")
+        .to_string();
+
+    let cfg_guard = match begin_commit(&state).await {
+        Ok(commit) => commit,
+        Err(resp) => return *resp,
+    };
+    let before = state.config.read().clone();
+    let mut working = cfg_guard.current_config();
+    if working.spaces.contains_key(&id) {
+        return conflict(format!("space '{id}' already exists"));
+    }
+
+    let mut reservations = Vec::new();
+    let mut created_paths = vec![format!("spaces.{id}")];
+
+    if !working.agents.contains_key(&agent) {
+        match state.agent_lifecycle.reserve_config_mutation(agent.clone()) {
+            Ok(res) => reservations.push(res),
+            Err(e) => return conflict(format!("agent '{agent}' busy: {e}")),
+        }
+        let template = isolated_agent_template(&working);
+        working.agents.insert(agent.clone(), template);
+        let key = format!("agents.{agent}");
+        working.mark_dirty(&key);
+        created_paths.push(key);
+    }
+
+    if !review_agent.is_empty() && !working.agents.contains_key(&review_agent) {
+        match state
+            .agent_lifecycle
+            .reserve_config_mutation(review_agent.clone())
+        {
+            Ok(res) => reservations.push(res),
+            Err(e) => return conflict(format!("review_agent '{review_agent}' busy: {e}")),
+        }
+        let mut template = isolated_agent_template(&working);
+        template.workspace.path = Some(working.agent_workspace_dir(&agent));
+        working.agents.insert(review_agent.clone(), template);
+        let key = format!("agents.{review_agent}");
+        working.mark_dirty(&key);
+        created_paths.push(key);
+    }
+
+    let space_cfg = zeroclaw_config::schema::SpaceConfig {
+        enabled: true,
+        agent: agent.clone(),
+        review_agent,
+        path,
+        title: title.clone(),
+    };
+    working.spaces.insert(id.clone(), space_cfg.clone());
+    working.mark_dirty(&format!("spaces.{id}"));
+
+    let Some(dir) = working.space_dir(&id) else {
+        return bad_request("invalid space path: must stay inside the agent workspace");
+    };
+
+    let mut write_set = ConfigWriteSet::by_effect(
+        &before,
+        &working,
+        working.dirty_paths.iter().map(String::as_str),
+    );
+    for created_path in created_paths {
+        write_set = write_set.with(created_path, Verb::Create);
+    }
+    let authorization = match authorize_config_write(&principal, write_set, &cfg_guard) {
+        Ok(auth) => auth,
+        Err(denied) => return denied.into_response(),
+    };
+
+    let init_title = title.clone();
+    let init_author = Author::agent(&agent);
+    let head = match blocking(move || zeroclaw_spaces::init_space(&dir, &init_title, &init_author))
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => return error_response(&e),
+    };
+
+    if let Err(resp) = api_config::persist_and_swap_retaining(
+        &state,
+        authorization,
+        working,
+        cfg_guard,
+        reservations,
+        Vec::new(),
+    )
+    .await
+    {
+        return resp;
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(space_info_from(&id, &space_cfg, Some(head), None)),
+    )
+        .into_response()
+}
+
+/// `PATCH /api/spaces/{id}`: update title, review_agent, or archive/restore (`enabled`).
+pub async fn handle_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<UpdateSpaceBody>,
+) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+    let cfg_guard = match begin_commit(&state).await {
+        Ok(commit) => commit,
+        Err(resp) => return *resp,
+    };
+    let before = state.config.read().clone();
+    let mut working = cfg_guard.current_config();
+    let Some(space) = working.spaces.get_mut(&id) else {
+        return not_declared(&id);
+    };
+    if let Some(title) = body.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return bad_request("title cannot be empty");
+        }
+        space.title = trimmed.to_string();
+    }
+    if let Some(review_agent) = body.review_agent {
+        let trimmed = review_agent.trim();
+        if !trimmed.is_empty()
+            && let Err(resp) = validate_agent_alias(trimmed, "review_agent")
+        {
+            return *resp;
+        }
+        space.review_agent = trimmed.to_string();
+    }
+    if let Some(enabled) = body.enabled {
+        space.enabled = enabled;
+    }
+    let snapshot = space.clone();
+    working.mark_dirty(&format!("spaces.{id}"));
+
+    let authorization = match authorize_config_write(
+        &principal,
+        ConfigWriteSet::by_effect(
+            &before,
+            &working,
+            working.dirty_paths.iter().map(String::as_str),
+        )
+        .with(format!("spaces.{id}"), Verb::Update),
+        &cfg_guard,
+    ) {
+        Ok(auth) => auth,
+        Err(denied) => return denied.into_response(),
+    };
+
+    let resolved = snapshot
+        .enabled
+        .then(|| ConfiguredSpace::resolve(&working, &id))
+        .flatten();
+
+    if let Err(resp) = api_config::persist_and_swap(&state, authorization, working, cfg_guard).await
+    {
+        return resp;
+    }
+
+    let (head, error) = match resolved {
+        Some(configured) => {
+            let events = state.event_tx.clone();
+            match blocking(move || configured.open(&events)?.head()).await {
+                Ok(h) => (Some(h), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        }
+        None => (None, None),
+    };
+
+    Json(space_info_from(&id, &snapshot, head, error)).into_response()
+}
+
+/// `DELETE /api/spaces/{id}`: archive (disable) a space without deleting its git repository.
+pub async fn handle_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    principal: RequestPrincipal,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+    let cfg_guard = match begin_commit(&state).await {
+        Ok(commit) => commit,
+        Err(resp) => return *resp,
+    };
+    let before = state.config.read().clone();
+    let mut working = cfg_guard.current_config();
+    let Some(space) = working.spaces.get_mut(&id) else {
+        return not_declared(&id);
+    };
+    space.enabled = false;
+    working.mark_dirty(&format!("spaces.{id}"));
+
+    let authorization = match authorize_config_write(
+        &principal,
+        ConfigWriteSet::by_effect(
+            &before,
+            &working,
+            working.dirty_paths.iter().map(String::as_str),
+        )
+        .with(format!("spaces.{id}"), Verb::Delete),
+        &cfg_guard,
+    ) {
+        Ok(auth) => auth,
+        Err(denied) => return denied.into_response(),
+    };
+
+    if let Err(resp) = api_config::persist_and_swap(&state, authorization, working, cfg_guard).await
+    {
+        return resp;
+    }
+
+    Json(json!({ "id": id, "archived": true })).into_response()
 }
 
 /// `GET /api/spaces/{id}/tree`
@@ -459,7 +839,7 @@ mod tests {
 
     use axum::body::to_bytes;
     use axum::http::Request;
-    use axum::routing::{get, post};
+    use axum::routing::{get, patch, post};
     use tower::ServiceExt;
 
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
@@ -497,6 +877,9 @@ mod tests {
         git(&ws, &["commit", "-qm", "init"]);
         let head = git(&ws, &["rev-parse", "HEAD"]);
         let mut config = zeroclaw_config::schema::Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().to_path_buf();
+        std::fs::write(&config.config_path, "").expect("seed config.toml");
         config.gateway.require_pairing = require_pairing;
         let mut agent = zeroclaw_config::schema::AliasedAgentConfig::default();
         agent.workspace.path = Some(ws.clone());
@@ -518,7 +901,8 @@ mod tests {
                 zeroclaw_config::pairing::PairingCodePolicy::default(),
             ));
         let app = axum::Router::new()
-            .route("/api/spaces", get(handle_list))
+            .route("/api/spaces", get(handle_list).post(handle_create))
+            .route("/api/spaces/{id}", patch(handle_update).delete(handle_delete))
             .route("/api/spaces/{id}/tree", get(handle_tree))
             .route("/api/spaces/{id}/file", get(handle_file))
             .route("/api/spaces/{id}/changes", get(handle_changes))
@@ -701,6 +1085,133 @@ mod tests {
             .expect("request");
         let res = app.clone().oneshot(authed).await.expect("response");
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn create_update_archive_and_restore_space_lifecycle() {
+        let (_tmp, app, _, _) = fixture(false);
+
+        // Create a new isolated space `climbing`.
+        let create_req = Request::post("/api/spaces")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "id": "climbing", "title": "Climbing" }).to_string(),
+            ))
+            .expect("request");
+        let (s, _, b) = call(&app, create_req).await;
+        assert_eq!(s, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
+        let created = json_of(&b);
+        assert_eq!(created["id"], "climbing");
+        assert_eq!(created["title"], "Climbing");
+        assert_eq!(created["agent"], "climbing");
+        assert_eq!(created["review_agent"], "scribe-climbing");
+        assert_eq!(created["enabled"], true);
+        assert!(created["head"].as_str().is_some_and(|h| !h.is_empty()));
+
+        // Immediately readable via /api/spaces/climbing/tree with seeded files.
+        let (s, _, b) = call(&app, get_req("/api/spaces/climbing/tree")).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let files = json_of(&b)["files"].as_array().cloned().unwrap_or_default();
+        let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+        assert_eq!(paths, vec!["README.md", "reminders.md"]);
+
+        // Rename via PATCH /api/spaces/climbing.
+        let patch_req = Request::builder()
+            .method("PATCH")
+            .uri("/api/spaces/climbing")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "title": "Climbing & Crags" }).to_string(),
+            ))
+            .expect("request");
+        let (s, _, b) = call(&app, patch_req).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["title"], "Climbing & Crags");
+
+        // Archive via DELETE /api/spaces/climbing (non-destructive).
+        let del_req = Request::delete("/api/spaces/climbing")
+            .body(Body::empty())
+            .expect("request");
+        let (s, _, b) = call(&app, del_req).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["archived"], true);
+
+        // Hidden from default GET /api/spaces, visible with ?include_archived=true.
+        let (s, _, b) = call(&app, get_req("/api/spaces")).await;
+        assert_eq!(s, StatusCode::OK);
+        let active_ids: Vec<String> = json_of(&b)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(active_ids, vec!["home"]);
+
+        let (s, _, b) = call(&app, get_req("/api/spaces?include_archived=true")).await;
+        assert_eq!(s, StatusCode::OK);
+        let all_ids: Vec<String> = json_of(&b)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(all_ids, vec!["climbing", "home"]);
+
+        // Restore via PATCH enabled=true and verify git history stayed intact.
+        let restore_req = Request::builder()
+            .method("PATCH")
+            .uri("/api/spaces/climbing")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "enabled": true }).to_string()))
+            .expect("request");
+        let (s, _, b) = call(&app, restore_req).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(json_of(&b)["enabled"], true);
+        let (s, _, _) = call(&app, get_req("/api/spaces/climbing/tree")).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn create_space_validates_id_duplicates_and_auth() {
+        let (_tmp, app, _, _) = fixture(true);
+
+        // Unauthenticated POST is rejected with 401.
+        let unauth = Request::post("/api/spaces")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "id": "climbing" }).to_string()))
+            .expect("request");
+        let (s, _, _) = call(&app, unauth).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // Invalid ids, reserved agent, and traversal paths -> 400.
+        for payload in [
+            json!({ "id": "../escape" }),
+            json!({ "id": "Bad Upper" }),
+            json!({ "id": "default" }),
+            json!({ "id": "ok", "path": "../escape" }),
+        ] {
+            let req = Request::post("/api/spaces")
+                .header(header::AUTHORIZATION, "Bearer zc_space_test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("request");
+            let (s, _, b) = call(&app, req).await;
+            assert_eq!(
+                s,
+                StatusCode::BAD_REQUEST,
+                "payload={payload} body={}",
+                String::from_utf8_lossy(&b)
+            );
+        }
+
+        // Duplicate space id -> 409.
+        let dup = Request::post("/api/spaces")
+            .header(header::AUTHORIZATION, "Bearer zc_space_test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "id": "home" }).to_string()))
+            .expect("request");
+        let (s, _, _) = call(&app, dup).await;
+        assert_eq!(s, StatusCode::CONFLICT);
     }
 
     #[test]
