@@ -14311,6 +14311,7 @@ dependencies = [
  "zeroclaw-rpc-client",
  "zeroclaw-rpc-proto",
  "zeroclaw-runtime",
+ "zeroclaw-spaces",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tools",
@@ -14659,6 +14660,7 @@ dependencies = [
  "zeroclaw-relay-proto",
  "zeroclaw-rpc-proto",
  "zeroclaw-sop-graph",
+ "zeroclaw-spaces",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
@@ -14676,6 +14678,17 @@ dependencies = [
  "serde_json",
  "strum",
  "strum_macros",
+]
+
+[[package]]
+name = "zeroclaw-spaces"
+version = "0.9.0"
+dependencies = [
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

@@ -648,6 +648,22 @@ pub struct Config {
     #[nested]
     pub file_watchers: HashMap<String, FileWatcherConfig>,
 
+    /// Spaces (`[spaces.<id>]`): folders of an agent workspace that
+    /// offline-first clients read and edit through `/api/spaces`. Nothing is
+    /// exposed unless declared here. The folder must be inside a git
+    /// repository; see [`SpaceConfig`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    #[group = "Storage"]
+    pub spaces: HashMap<String, SpaceConfig>,
+
+    /// The committer for the git repository holding the spaces
+    /// (`[spaces_sync]`); see [`SpacesSyncConfig`].
+    #[serde(default)]
+    #[nested]
+    #[group = "Storage"]
+    pub spaces_sync: SpacesSyncConfig,
+
     /// Hardware configuration (wizard-driven physical world setup).
     #[serde(default)]
     #[nested]
@@ -14425,6 +14441,131 @@ impl Default for FileWatcherCanvasConfig {
     }
 }
 
+// ── Spaces ───────────────────────────────────────────────────────
+
+/// A space (`[spaces.<id>]`): a folder of an agent's workspace that clients
+/// sync offline-first through `/api/spaces/<id>`.
+///
+/// Every client edit is stored as a git commit on the version the client
+/// started from, then merged without dropping content. Agents keep editing
+/// the files directly; their edits are committed before any merge.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "space"]
+#[serde(default)]
+pub struct SpaceConfig {
+    /// Expose this space. Default: `true`.
+    pub enabled: bool,
+    /// Agent alias whose workspace holds the folder.
+    pub agent: String,
+    /// Optional agent alias that clients ask to answer anchored comments on
+    /// this space. Passed through to clients by `/api/spaces`; it grants
+    /// that agent no access of its own.
+    pub review_agent: String,
+    /// Folder relative to that agent's workspace, e.g. `procedures`.
+    pub path: String,
+    /// Name shown by clients. Default: the space id.
+    pub title: String,
+}
+
+impl Default for SpaceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            agent: String::new(),
+            review_agent: String::new(),
+            path: String::new(),
+            title: String::new(),
+        }
+    }
+}
+
+/// Committer for the repository holding the spaces (`[spaces_sync]`).
+///
+/// When enabled it is the only thing that commits and pushes that
+/// repository: agents' edits inside a space are committed after
+/// `space_quiet_secs`, the rest of the repository after `quiet_secs`, and
+/// with a `remote` set, each round fetches, merges what others pushed and
+/// pushes (never force). Disable other auto-commit jobs on the same repository.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "spaces_sync"]
+#[serde(default)]
+pub struct SpacesSyncConfig {
+    /// Run the committer. Default: `false`.
+    pub enabled: bool,
+    /// Quiet period before agent edits inside a space are committed, so
+    /// clients see them quickly. Default: `5`.
+    pub space_quiet_secs: u64,
+    /// Quiet period before other edits in the repository are committed.
+    /// Default: `120`.
+    pub quiet_secs: u64,
+    /// Commit pending edits after this long even if they keep changing.
+    /// Default: `1800`.
+    pub max_wait_secs: u64,
+    /// Git remote to fetch from and push to. Empty: no remote. Default: empty.
+    pub remote: String,
+    /// Branch on the remote. Default: `main`.
+    pub branch: String,
+    /// Seconds between remote rounds. Default: `300`.
+    pub remote_interval_secs: u64,
+    /// Network timeout for one fetch or push. Default: `60`.
+    pub timeout_secs: u64,
+    /// Repository-relative paths never committed or merged. Default:
+    /// `["config.toml"]`.
+    pub exclude: Vec<String>,
+}
+
+impl Default for SpacesSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            space_quiet_secs: 5,
+            quiet_secs: 120,
+            max_wait_secs: 1800,
+            remote: String::new(),
+            branch: "main".to_string(),
+            remote_interval_secs: 300,
+            timeout_secs: 60,
+            exclude: vec!["config.toml".to_string()],
+        }
+    }
+}
+
+fn is_safe_relative_subpath(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let mut saw_component = false;
+    for comp in std::path::Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {
+                saw_component = true;
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    saw_component
+}
+
+impl Config {
+    /// The folder of space `id`, if it is declared, enabled, and stays inside
+    /// the owning agent's workspace (no `..` or absolute path escape).
+    pub fn space_dir(&self, id: &str) -> Option<std::path::PathBuf> {
+        let space = self.spaces.get(id).filter(|s| s.enabled)?;
+        if space.agent.is_empty() || !is_safe_relative_subpath(&space.path) {
+            return None;
+        }
+        Some(
+            self.agent_workspace_dir(&space.agent)
+                .join(space.path.trim()),
+        )
+    }
+}
+
 // ── Hooks ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
@@ -22577,6 +22718,8 @@ impl Default for Config {
             peer_groups: HashMap::new(),
             hooks: HooksConfig::default(),
             file_watchers: HashMap::new(),
+            spaces: HashMap::new(),
+            spaces_sync: SpacesSyncConfig::default(),
             hardware: HardwareConfig::default(),
             query_classification: QueryClassificationConfig::default(),
             transcription: TranscriptionConfig::default(),
@@ -36365,6 +36508,8 @@ auto_save = true
             peer_groups: HashMap::new(),
             hooks: HooksConfig::default(),
             file_watchers: HashMap::new(),
+            spaces: HashMap::new(),
+            spaces_sync: SpacesSyncConfig::default(),
             hardware: HardwareConfig::default(),
             transcription: TranscriptionConfig::default(),
             tts: TtsConfig::default(),
@@ -37831,6 +37976,8 @@ default_temperature = 0.7
             peer_groups: HashMap::new(),
             hooks: HooksConfig::default(),
             file_watchers: HashMap::new(),
+            spaces: HashMap::new(),
+            spaces_sync: SpacesSyncConfig::default(),
             hardware: HardwareConfig::default(),
             transcription: TranscriptionConfig::default(),
             tts: TtsConfig::default(),

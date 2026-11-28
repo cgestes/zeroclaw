@@ -1329,6 +1329,17 @@ pub async fn run_with_authority(
         crate::health::mark_component_ok("file_watchers");
     }
 
+    // Spaces committer: the only writer of the git repository holding the
+    // `[spaces.<id>]` folders. It reads its settings from the live config,
+    // commits an agent's space edits on its `agent_end` frame, and announces
+    // commits on the same bus.
+    handles.push(crate::spaces_sync::spawn(
+        live_config.clone(),
+        event_tx.clone(),
+        channels_cancel.clone(),
+    ));
+    crate::health::mark_component_ok("spaces_sync");
+
     if config.heartbeat.enabled {
         let heartbeat_cfg = config.clone();
         let heartbeat_execution_capability = daemon_execution_capability.clone();
