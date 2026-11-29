@@ -681,6 +681,15 @@ mod room_management {
     pub(super) fn build_create_room_request(
         options: &RoomCreationOptions,
     ) -> Result<CreateRoomRequest> {
+        // Rooms are not created inside a space here, so a parent would be
+        // silently dropped and the room would land somewhere else.
+        if options
+            .parent
+            .as_deref()
+            .is_some_and(|parent| !parent.trim().is_empty())
+        {
+            bail!("matrix: create_room does not support parent_room_id; omit it");
+        }
         let mut request = CreateRoomRequest::new();
         request.name = options.name.clone();
         request.topic = options.topic.clone();
@@ -10437,6 +10446,7 @@ mod tests {
                 visibility: Some(RoomVisibility::Public),
                 encryption: Some(true),
                 parent: None,
+                request_id: None,
             })
             .expect("request builds");
 
@@ -10458,6 +10468,17 @@ mod tests {
             .unwrap_err();
 
             assert!(err.to_string().contains("invalid invite user id"));
+        }
+
+        #[test]
+        fn create_room_request_rejects_a_parent() {
+            let err = build_create_room_request(&RoomCreationOptions {
+                parent: Some("!space:example.org".into()),
+                ..RoomCreationOptions::default()
+            })
+            .unwrap_err();
+
+            assert!(err.to_string().contains("parent_room_id"));
         }
 
         #[test]

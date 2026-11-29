@@ -23,12 +23,13 @@ tool-channel-room-param-action = Room-management action to perform.
 tool-channel-room-param-channel = Active channel key such as 'matrix.default'.
 tool-channel-room-param-name = Optional room name for create_room.
 tool-channel-room-param-topic = Optional room topic for create_room.
-tool-channel-room-param-invites = Optional user IDs to invite while creating the room.
+tool-channel-room-param-invites = Optional user IDs to invite while creating the room. Telegram without parent_room_id: exactly one numeric user ID. Bots cannot create Telegram groups, so the bot sends that user a button that creates the group (Topics on, the bot an admin) and returns room_id 'request:<id>'; the user must be on the channel allowlist. The group arrives later as a '[Shared chat · chat_id <id> · request <id> · title "<title>"]' message.
 tool-channel-room-param-visibility = Optional room visibility for create_room.
 tool-channel-room-param-encryption = Whether to request room encryption during create_room.
 tool-channel-room-param-room-id = Existing room ID for invite_user.
 tool-channel-room-param-parent-room-id = For create_room on channels whose rooms live inside an existing chat (Telegram: forum topics). The chat ID to create the topic in, e.g. a forum-enabled group ID or a bot DM chat ID. 'name' is the topic title. Returns room_id as 'chat_id:topic_id'.
 tool-channel-room-param-user-id = User ID to invite for invite_user.
+tool-channel-room-param-request-id = Optional positive 32-bit number for create_room on Telegram without parent_room_id: the shared-chat message that reports the group carries it as 'request <id>', so the caller can tell which request it answers.
 tool-channel-room-error-security = Action blocked: { $err }
 tool-channel-room-error-invalid-action = Invalid action '{ $action }': must be 'create_room' or 'invite_user'.
 tool-channel-room-error-not-initialized = No channels available yet (channels not initialized).
@@ -41,6 +42,7 @@ tool-channel-room-error-invalid-visibility = Invalid room visibility: { $err }
 tool-channel-room-error-missing-param = Missing '{ $param }' parameter.
 tool-channel-room-error-string-param = '{ $param }' must be a string.
 tool-channel-room-error-bool-param = '{ $param }' must be a boolean.
+tool-channel-room-error-request-id = '{ $param }' must be a positive 32-bit integer.
 
 tool-cloud-ops = Cloud transformation advisory tool. Analyzes IaC plans, assesses migration paths, reviews costs, and checks architecture against Well-Architected Framework pillars. Read-only: does not create or modify cloud resources.
 
