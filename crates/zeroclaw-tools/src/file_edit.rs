@@ -338,7 +338,26 @@ impl FileEditTool {
                     )
                     .map_err(crate::identity_history::capture_error)?;
             }
-            match write_file_atomic(&parent_dir, Path::new(&file_name), new_content.as_bytes()) {
+            // Where a rename cannot replace the file, write it in place: a file
+            // bind-mounted on its own (EBUSY, EXDEV) or a directory the agent
+            // cannot create files in (EACCES). A replaced file keeps its
+            // permission bits but not its owner, ACLs or extended attributes,
+            // and a hard link is split: only this name gets the new content, so
+            // an edit never writes through to a name outside the workspace.
+            let written =
+                match write_file_atomic(&parent_dir, Path::new(&file_name), new_content.as_bytes())
+                {
+                    Err(FilesystemBoundaryError::Io(error)) if cannot_replace_file(&error) => {
+                        write_file_in_place(
+                            &parent_dir,
+                            Path::new(&file_name),
+                            new_content.as_bytes(),
+                        )
+                    }
+                    written => written,
+                };
+
+            match written {
                 Ok(()) => Ok(ToolResult {
                     success: true,
                     output: format!(
@@ -362,6 +381,48 @@ impl FileEditTool {
         })
         .await?
     }
+}
+
+/// Errors that mean the file cannot be replaced by a rename, though it may
+/// still be writable in place.
+fn cannot_replace_file(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ResourceBusy
+            | std::io::ErrorKind::CrossesDevices
+            | std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Write `bytes` over the regular file `name` in `parent` in place, without
+/// following a symlink: for a file `write_file_atomic` cannot replace.
+fn write_file_in_place(
+    parent: &cap_std::fs::Dir,
+    name: &Path,
+    bytes: &[u8],
+) -> Result<(), FilesystemBoundaryError> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use std::io::Write;
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true);
+    options.follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let mut file = parent.open_with(name, &options)?;
+    if !file.metadata()?.is_file() {
+        return Err(FilesystemBoundaryError::Denied {
+            key: "tool-filesystem-boundary-error-not-regular",
+            path: name.to_path_buf(),
+        });
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn localize_filesystem_boundary(error: &FilesystemBoundaryError) -> String {
@@ -654,6 +715,39 @@ mod tests {
         assert_eq!(content, "goodbye world");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_edit_does_not_write_through_a_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::write(workspace.join("test.txt"), "hello world")
+            .await
+            .unwrap();
+        tokio::fs::hard_link(workspace.join("test.txt"), dir.path().join("other.txt"))
+            .await
+            .unwrap();
+
+        let result = test_tool(workspace.clone())
+            .execute(json!({
+                "path": "test.txt",
+                "old_string": "hello",
+                "new_string": "goodbye"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "edit should succeed: {:?}", result.error);
+        let edited = tokio::fs::read_to_string(workspace.join("test.txt"))
+            .await
+            .unwrap();
+        assert_eq!(edited, "goodbye world");
+        let other = tokio::fs::read_to_string(dir.path().join("other.txt"))
+            .await
+            .unwrap();
+        assert_eq!(other, "hello world");
     }
 
     #[tokio::test]
