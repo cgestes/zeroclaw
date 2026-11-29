@@ -648,6 +648,11 @@ pub struct RoomCreationOptions {
     /// inside a forum-enabled group or a bot DM with topics on).
     #[serde(default)]
     pub parent: Option<String>,
+    /// The caller's id for a room that comes into being later, which the
+    /// channel reports back with it (Telegram: the `request_chat` request
+    /// id, echoed in the shared-chat message). `None` lets the channel pick.
+    #[serde(default)]
+    pub request_id: Option<i32>,
 }
 
 impl SendMessage {
