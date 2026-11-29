@@ -2679,11 +2679,18 @@ pub async fn handle_patch(
                     Ok(v) => v,
                     Err(e) => return error_response(map_prop_error(e, &path).with_op_index(idx)),
                 };
-                let want_str = match json_to_setprop_string(&want, info.as_ref().map(|i| i.kind)) {
+                let kind = info.as_ref().map(|i| i.kind);
+                let want_str = match json_to_setprop_string(&want, kind) {
                     Ok(s) => s,
                     Err(e) => return error_response(e.with_path(&path).with_op_index(idx)),
                 };
-                if actual_str != want_str {
+                // get_prop displays string arrays as TOML, while set_prop accepts JSON.
+                let matches = actual_str == want_str
+                    || (kind == Some(zeroclaw_config::traits::PropKind::StringArray)
+                        && want.is_array()
+                        && toml::Value::try_from(&want)
+                            .is_ok_and(|value| value.to_string() == actual_str));
+                if !matches {
                     return error_response(
                         ConfigApiError::new(
                             ConfigApiCode::ValidationFailed,
@@ -4936,6 +4943,56 @@ mod tests {
                 before.to_bits(),
                 "{value}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_tests_multi_value_string_arrays_and_rejects_stale_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .risk_profiles
+            .insert("tester".into(), Default::default());
+        config
+            .set_prop(
+                "risk_profiles.tester.allowed_tools",
+                r#"["shell","file_read"]"#,
+            )
+            .unwrap();
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let path = "/risk_profiles/tester/allowed_tools";
+
+        for (expected, success) in [
+            (serde_json::json!(["file_read", "shell"]), false),
+            (serde_json::json!(["shell", "file_read"]), true),
+        ] {
+            let (status, json) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    axum::Json(serde_json::json!([
+                        {"op":"test", "path":path, "value":expected},
+                        {"op":"replace", "path":path, "value":["file_read"]}
+                    ])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status.is_success(), success, "{json}");
+            let current = state
+                .config
+                .read()
+                .get_prop("risk_profiles.tester.allowed_tools")
+                .unwrap();
+            let tools: Vec<String> = serde_json::from_str(&current).unwrap();
+            if success {
+                assert_eq!(tools, ["file_read"]);
+            } else {
+                assert_eq!(json["code"], "validation_failed");
+                assert_eq!(tools, ["shell", "file_read"]);
+            }
         }
     }
 
