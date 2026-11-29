@@ -51,8 +51,8 @@ mod component {
             "Publish (replace) the Slack App Home tab for one Slack user via views.publish. \
              Pass a list of sections, each with a title and a list of plain-text items \
              (e.g. scheduled cron jobs, recent cron runs, recent actions). The whole tab is \
-             replaced on every call, so always send the complete content. Only operator-allowed \
-             user IDs can be targeted; omit user_id to use the configured default."
+             replaced on every call, so always send the complete content. Only the configured \
+             default user and allowed_user_ids can be targeted; omit user_id to use the default."
                 .into()
         }
 
