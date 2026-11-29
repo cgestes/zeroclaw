@@ -117,6 +117,10 @@ impl Tool for ChannelRoomTool {
                     "type": "string",
                     "description": tool_msg("tool-channel-room-param-parent-room-id")
                 },
+                "request_id": {
+                    "type": "integer",
+                    "description": tool_msg("tool-channel-room-param-request-id")
+                },
                 "user_id": {
                     "type": "string",
                     "description": tool_msg("tool-channel-room-param-user-id")
@@ -285,7 +289,26 @@ fn room_creation_options(args: &serde_json::Value) -> anyhow::Result<RoomCreatio
         visibility,
         encryption: optional_bool(args, "encryption")?,
         parent: optional_string(args, "parent_room_id")?.map(str::to_string),
+        request_id: optional_request_id(args)?,
     })
+}
+
+/// A positive 32-bit `request_id`, when given.
+fn optional_request_id(args: &serde_json::Value) -> anyhow::Result<Option<i32>> {
+    match args.get("request_id") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|id| *id > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::Error::msg(tool_msg_with_args(
+                    "tool-channel-room-error-request-id",
+                    &[("param", "request_id")],
+                ))
+            }),
+    }
 }
 
 fn required_string<'a>(args: &'a serde_json::Value, key: &str) -> anyhow::Result<&'a str> {
@@ -467,6 +490,23 @@ mod tests {
         assert_eq!(options.invites, vec!["@alice:example.org"]);
         assert_eq!(options.visibility, Some(RoomVisibility::Private));
         assert_eq!(options.encryption, Some(true));
+    }
+
+    #[test]
+    fn request_id_is_a_positive_32_bit_number() {
+        let options = |id: serde_json::Value| room_creation_options(&json!({ "request_id": id }));
+        assert_eq!(options(json!(4821)).unwrap().request_id, Some(4821));
+        assert_eq!(options(serde_json::Value::Null).unwrap().request_id, None);
+        assert_eq!(room_creation_options(&json!({})).unwrap().request_id, None);
+        for bad in [
+            json!(0),
+            json!(-3),
+            json!(1_i64 << 31),
+            json!("12"),
+            json!(1.5),
+        ] {
+            assert!(options(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]
