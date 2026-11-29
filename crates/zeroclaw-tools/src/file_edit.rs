@@ -1,3 +1,4 @@
+use crate::helpers::filesystem_boundary::FilesystemBoundaryError;
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
@@ -252,11 +253,17 @@ impl FileEditTool {
         let new_content = content.replacen(old_string, new_string, 1);
 
         // Replace the file atomically (synced temp file, then rename), so a
-        // full disk or a crash can never leave it truncated.
+        // full disk or a crash can never leave it truncated. Where a rename
+        // cannot replace the file, write it in place as before: a file
+        // bind-mounted on its own (EBUSY, EXDEV) or a directory the agent
+        // cannot create files in (EACCES). A replaced file keeps its
+        // permission bits but not its owner, ACLs or extended attributes,
+        // and a hard link is split: only this name gets the new content, so
+        // an edit never writes through to a name outside the workspace.
         let parent = resolved_parent.clone();
         let name = file_name.to_os_string();
         let bytes = new_content.clone().into_bytes();
-        let written = tokio::task::spawn_blocking(move || {
+        let atomic = tokio::task::spawn_blocking(move || {
             let dir = crate::helpers::filesystem_boundary::open_absolute_dir_nofollow(&parent)?;
             crate::helpers::filesystem_boundary::write_file_atomic(
                 &dir,
@@ -264,9 +271,15 @@ impl FileEditTool {
                 &bytes,
             )
         })
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))
-        .and_then(|r| r.map_err(|e| std::io::Error::other(e.to_string())));
+        .await;
+        let written = match atomic {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(FilesystemBoundaryError::Io(e))) if cannot_replace_file(&e) => {
+                tokio::fs::write(&resolved_target, &new_content).await
+            }
+            Ok(Err(e)) => Err(std::io::Error::other(e.to_string())),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        };
 
         match written {
             Ok(()) => Ok(ToolResult {
@@ -285,6 +298,17 @@ impl FileEditTool {
             }),
         }
     }
+}
+
+/// Errors that mean the file cannot be replaced by a rename, though it may
+/// still be writable in place.
+fn cannot_replace_file(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ResourceBusy
+            | std::io::ErrorKind::CrossesDevices
+            | std::io::ErrorKind::PermissionDenied
+    )
 }
 
 fn no_match_diagnostic(content: &str, old_string: &str) -> String {
@@ -568,6 +592,39 @@ mod tests {
         assert_eq!(content, "goodbye world");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_edit_does_not_write_through_a_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::write(workspace.join("test.txt"), "hello world")
+            .await
+            .unwrap();
+        tokio::fs::hard_link(workspace.join("test.txt"), dir.path().join("other.txt"))
+            .await
+            .unwrap();
+
+        let result = test_tool(workspace.clone())
+            .execute(json!({
+                "path": "test.txt",
+                "old_string": "hello",
+                "new_string": "goodbye"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "edit should succeed: {:?}", result.error);
+        let edited = tokio::fs::read_to_string(workspace.join("test.txt"))
+            .await
+            .unwrap();
+        assert_eq!(edited, "goodbye world");
+        let other = tokio::fs::read_to_string(dir.path().join("other.txt"))
+            .await
+            .unwrap();
+        assert_eq!(other, "hello world");
     }
 
     #[tokio::test]
