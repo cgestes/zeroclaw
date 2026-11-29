@@ -1,0 +1,25 @@
+[package]
+name = "slack-home"
+version = "0.1.0"
+edition = "2021"
+description = "ZeroClaw tool plugin: publish a Slack App Home tab (views.publish)"
+license = "MIT OR Apache-2.0"
+
+# Built on its own (for wasm32-wasip2), outside ZeroClaw's workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wit-bindgen = "0.46"
+waki = "0.5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
