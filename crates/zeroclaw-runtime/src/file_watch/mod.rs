@@ -14,13 +14,14 @@ pub mod canvas;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use glob::{MatchOptions, Pattern};
 use notify::{EventKind, RecursiveMode, Watcher as _};
+use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::hook::{FileChangeEvent, FileChangeKind};
 use zeroclaw_config::schema::{FileWatcherCanvasConfig, FileWatcherConfig};
@@ -33,6 +34,14 @@ const GLOB_OPTS: MatchOptions = MatchOptions {
     require_literal_separator: true,
     require_literal_leading_dot: false,
 };
+
+/// Files larger than this are never read: the canvas cannot hold them, and
+/// change detection falls back to their size and modification time.
+const MAX_READ_BYTES: u64 = crate::tools::MAX_CONTENT_SIZE as u64;
+
+/// A debounced batch is flushed after at most this many debounce periods,
+/// even if changes keep arriving.
+const MAX_DEBOUNCE_PERIODS: u32 = 10;
 
 fn log_info(watcher: &str, msg: &str, attrs: serde_json::Value) {
     ::zeroclaw_log::record!(
@@ -57,6 +66,19 @@ fn content_hash(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// Change fingerprint of a file too large to read: size and mtime.
+fn metadata_hash(meta: &std::fs::Metadata) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (meta.len(), meta.modified().ok()).hash(&mut h);
+    h.finish()
+}
+
+/// `rel_path` is `/`-separated. Hidden components (`.git`, editor swap
+/// files) are never watched.
+fn is_hidden(rel_path: &str) -> bool {
+    rel_path.split('/').any(|c| c.starts_with('.'))
 }
 
 fn now_local() -> String {
@@ -84,12 +106,19 @@ impl PathFilter {
 
     /// `rel_path` is `/`-separated. Hidden components are always excluded.
     fn admits(&self, rel_path: &str) -> bool {
-        if rel_path.is_empty() || rel_path.split('/').any(|c| c.starts_with('.')) {
+        if rel_path.is_empty() || is_hidden(rel_path) {
             return false;
         }
         let included = self.include.is_empty()
-            || self.include.iter().any(|p| p.matches_with(rel_path, GLOB_OPTS));
-        included && !self.exclude.iter().any(|p| p.matches_with(rel_path, GLOB_OPTS))
+            || self
+                .include
+                .iter()
+                .any(|p| p.matches_with(rel_path, GLOB_OPTS));
+        included
+            && !self
+                .exclude
+                .iter()
+                .any(|p| p.matches_with(rel_path, GLOB_OPTS))
     }
 }
 
@@ -113,7 +142,11 @@ impl CanvasMirror {
             );
             return;
         }
-        if self.store.render(id, &self.cfg.content_type, content).is_none() {
+        if self
+            .store
+            .render(id, &self.cfg.content_type, content)
+            .is_none()
+        {
             log_warn(
                 watcher,
                 "file watcher: canvas limit reached; document not mirrored",
@@ -122,10 +155,33 @@ impl CanvasMirror {
         }
     }
 
+    /// Canvas id for `rel_path`: the id it is already mirrored under, else its
+    /// conventional id, suffixed when the index or another mirrored document
+    /// already uses it (`a/b.md` and `a-b.md` both map to `a-b`).
+    fn assign_id(&self, watcher: &str, rel_path: &str) -> String {
+        if let Some((id, _)) = self.docs.get(rel_path) {
+            return id.clone();
+        }
+        let index_id = self.cfg.index_canvas_id.as_str();
+        let wanted = canvas::canvas_id(rel_path, index_id);
+        let id = canvas::disambiguate(&wanted, |id| {
+            (!index_id.is_empty() && id == index_id)
+                || self.docs.values().any(|(other, _)| other == id)
+        });
+        if id != wanted {
+            log_warn(
+                watcher,
+                "file watcher: canvas id already in use; document mirrored under a suffixed id",
+                serde_json::json!({"rel_path": rel_path, "wanted": wanted, "canvas_id": id}),
+            );
+        }
+        id
+    }
+
     fn apply(&mut self, watcher: &str, root_name: &str, rel_path: &str, content: Option<&str>) {
-        let id = canvas::canvas_id(rel_path, &self.cfg.index_canvas_id);
         match content {
             Some(text) if !(self.cfg.skip_stubs && canvas::is_stub(text)) => {
+                let id = self.assign_id(watcher, rel_path);
                 let rendered = canvas::render_document(
                     text,
                     rel_path,
@@ -138,9 +194,10 @@ impl CanvasMirror {
                 self.docs
                     .insert(rel_path.to_string(), (id, canvas::title(text, rel_path)));
             }
-            // Removed, or became a stub: clear it if we had mirrored it.
+            // Removed, too large, or became a stub: clear it if we had
+            // mirrored it.
             _ => {
-                if self.docs.remove(rel_path).is_some() {
+                if let Some((id, _)) = self.docs.remove(rel_path) {
                     self.store.clear(&id);
                 }
             }
@@ -255,17 +312,121 @@ impl FileWatcher {
         })
     }
 
-    fn rel_path(&self, path: &Path) -> Option<String> {
-        let rel = path.strip_prefix(&self.root).ok()?;
-        let parts: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("/"))
+    /// `path` relative to the (canonical) root, `/`-separated (`""` for the
+    /// root itself); `None` when it lies outside the root. Event paths can
+    /// arrive non-canonical (`/var` vs `/private/var` on macOS, `\\?\` on
+    /// Windows), so when the plain prefix strip fails the nearest existing
+    /// ancestor is canonicalised. The last component is never resolved: a
+    /// symlink stays a symlink and is rejected later by [`Self::lstat`].
+    fn relative(&self, path: &Path) -> Option<String> {
+        let canonical;
+        let rel = match path.strip_prefix(&self.root) {
+            Ok(rel) => rel,
+            Err(_) => {
+                canonical = Self::canonicalize_ancestor(path)?;
+                canonical.strip_prefix(&self.root).ok()?
+            }
+        };
+        let mut parts = Vec::new();
+        for component in rel.components() {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            parts.push(part.to_string_lossy());
+        }
+        Some(parts.join("/"))
     }
 
-    /// Recursively list regular files under `dir` (no symlinked dirs, no
-    /// hidden entries).
+    /// `path` with its nearest existing ancestor canonicalised and the
+    /// components below it (including the last) kept as they are.
+    fn canonicalize_ancestor(path: &Path) -> Option<PathBuf> {
+        let mut tail = Vec::new();
+        let mut base = path;
+        loop {
+            tail.push(base.file_name()?);
+            base = base.parent()?;
+            if let Ok(mut canonical) = base.canonicalize() {
+                canonical.extend(tail.iter().rev());
+                return Some(canonical);
+            }
+        }
+    }
+
+    fn rel_path(&self, path: &Path) -> Option<String> {
+        self.relative(path).filter(|rel| !rel.is_empty())
+    }
+
+    /// Metadata of `root/rel` without following symlinks. `None` when it is
+    /// missing or any component (the last included) is a symlink, so a link
+    /// inside the tree never exposes files outside it.
+    fn lstat(&self, rel: &str) -> Option<std::fs::Metadata> {
+        let mut path = self.root.clone();
+        let mut meta = std::fs::symlink_metadata(&path).ok()?;
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            path.push(part);
+            meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+        Some(meta)
+    }
+
+    /// Whether a raw event path can affect a watched file. Paths outside the
+    /// root, hidden paths and files the include/exclude filter rejects are
+    /// dropped so they neither extend the debounce nor enter the batch. A
+    /// directory, or a vanished path with tracked files under it, is kept:
+    /// it can hold admitted files.
+    fn is_relevant(&self, path: &Path) -> bool {
+        let Some(rel) = self.relative(path) else {
+            return false;
+        };
+        if rel.is_empty() || self.filter.admits(&rel) {
+            return true;
+        }
+        if is_hidden(&rel) {
+            return false;
+        }
+        match self.lstat(&rel) {
+            Some(meta) => meta.is_dir(),
+            None => {
+                let prefix = format!("{rel}/");
+                self.hashes.keys().any(|k| k.starts_with(&prefix))
+            }
+        }
+    }
+
+    /// Change fingerprint of a regular file, plus its text when the canvas
+    /// mirror consumes it (`None` otherwise, or when the file is over
+    /// [`MAX_READ_BYTES`]). Oversized files are not read; their size and
+    /// mtime stand in for the content hash.
+    async fn read_file(
+        &self,
+        full: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Option<(u64, Option<String>)> {
+        if meta.len() <= MAX_READ_BYTES {
+            let file = tokio::fs::File::open(full).await.ok()?;
+            let mut bytes = Vec::new();
+            file.take(MAX_READ_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .ok()?;
+            // Re-check: the file may have grown since `meta` was taken.
+            if bytes.len() as u64 <= MAX_READ_BYTES {
+                let hash = content_hash(&bytes);
+                let text = self.mirror.is_some().then(|| {
+                    String::from_utf8(bytes)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+                });
+                return Some((hash, text));
+            }
+        }
+        Some((metadata_hash(meta), None))
+    }
+
+    /// Recursively list regular files under `dir`. Hidden entries and
+    /// symlinks are skipped (`DirEntry::file_type` does not follow links).
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -288,14 +449,21 @@ impl FileWatcher {
     pub async fn process(&mut self, raw: Vec<PathBuf>, fire_hooks: bool) -> Vec<FileChangeEvent> {
         let mut candidates: BTreeSet<String> = BTreeSet::new();
         for path in raw {
-            if path.is_dir() {
-                let mut files = Vec::new();
-                Self::walk(&path, &mut files);
-                candidates.extend(files.iter().filter_map(|f| self.rel_path(f)));
-            } else if let Some(rel) = self.rel_path(&path) {
-                if !path.exists() {
-                    // A removed directory only reports itself: expand to the
-                    // tracked files that lived under it.
+            let Some(rel) = self.relative(&path) else {
+                continue;
+            };
+            match self.lstat(&rel) {
+                Some(meta) if meta.is_dir() => {
+                    let mut files = Vec::new();
+                    Self::walk(&self.root.join(&rel), &mut files);
+                    candidates.extend(files.iter().filter_map(|f| self.rel_path(f)));
+                }
+                Some(_) => {
+                    candidates.insert(rel);
+                }
+                // Gone, or replaced by a symlink. A removed directory only
+                // reports itself: expand to the tracked files under it.
+                None if !rel.is_empty() => {
                     let prefix = format!("{rel}/");
                     candidates.extend(
                         self.hashes
@@ -303,8 +471,9 @@ impl FileWatcher {
                             .filter(|k| k.starts_with(&prefix))
                             .cloned(),
                     );
+                    candidates.insert(rel);
                 }
-                candidates.insert(rel);
+                None => {}
             }
         }
 
@@ -314,18 +483,22 @@ impl FileWatcher {
                 continue;
             }
             let full = self.root.join(&rel);
-            let (kind, content) = if full.is_file() {
-                let Ok(bytes) = tokio::fs::read(&full).await else {
+            let file = self.lstat(&rel).filter(std::fs::Metadata::is_file);
+            let (kind, content) = if let Some(meta) = file {
+                let Some((hash, content)) = self.read_file(&full, &meta).await else {
                     continue;
                 };
-                let h = content_hash(&bytes);
-                if self.hashes.insert(rel.clone(), h) == Some(h) {
+                if self.hashes.insert(rel.clone(), hash) == Some(hash) {
                     continue; // touched/rewritten with identical content
                 }
-                (
-                    FileChangeKind::Changed,
-                    Some(String::from_utf8_lossy(&bytes).into_owned()),
-                )
+                if content.is_none() && self.mirror.is_some() {
+                    log_warn(
+                        &self.name,
+                        "file watcher: document too large for the canvas; not mirrored",
+                        serde_json::json!({"rel_path": rel, "bytes": meta.len()}),
+                    );
+                }
+                (FileChangeKind::Changed, content)
             } else if self.hashes.remove(&rel).is_some() {
                 (FileChangeKind::Removed, None)
             } else {
@@ -359,6 +532,44 @@ impl FileWatcher {
     pub async fn sync_all(&mut self) -> usize {
         let root = self.root.clone();
         self.process(vec![root], false).await.len()
+    }
+
+    /// Wait for a relevant change, then collect relevant paths until the tree
+    /// has been quiet for `debounce`, or at most [`MAX_DEBOUNCE_PERIODS`]
+    /// debounce periods. `None` once `cancel` fires or the channel closes.
+    async fn next_batch(
+        &self,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> Option<BTreeSet<PathBuf>> {
+        let first = loop {
+            let p = tokio::select! {
+                () = cancel.cancelled() => return None,
+                p = rx.recv() => p?,
+            };
+            if self.is_relevant(&p) {
+                break p;
+            }
+        };
+        let mut batch = BTreeSet::from([first]);
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.debounce * MAX_DEBOUNCE_PERIODS;
+        let mut quiet_at = now + self.debounce;
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return None,
+                () = tokio::time::sleep_until(quiet_at.min(deadline)) => break,
+                p = rx.recv() => match p {
+                    Some(p) if self.is_relevant(&p) => {
+                        batch.insert(p);
+                        quiet_at = tokio::time::Instant::now() + self.debounce;
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+            }
+        }
+        Some(batch)
     }
 
     /// Watch until `cancel` fires. Errors only on setup failure.
@@ -399,26 +610,8 @@ impl FileWatcher {
             serde_json::json!({"root": self.root}),
         );
 
-        loop {
-            let first = tokio::select! {
-                () = cancel.cancelled() => break,
-                p = rx.recv() => match p { Some(p) => p, None => break },
-            };
-            let mut batch = vec![first];
-            // Debounce: keep collecting until the tree is quiet.
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => return Ok(()),
-                    () = tokio::time::sleep(self.debounce) => break,
-                    p = rx.recv() => match p {
-                        Some(p) => batch.push(p),
-                        None => break,
-                    },
-                }
-            }
-            batch.sort();
-            batch.dedup();
-            let events = self.process(batch, true).await;
+        while let Some(batch) = self.next_batch(&mut rx, &cancel).await {
+            let events = self.process(batch.into_iter().collect(), true).await;
             if !events.is_empty() {
                 log_info(
                     &self.name,

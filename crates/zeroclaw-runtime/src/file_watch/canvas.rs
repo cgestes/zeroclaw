@@ -37,6 +37,22 @@ pub fn canvas_id(rel_path: &str, index_id: &str) -> String {
     }
 }
 
+/// `wanted`, or the first `wanted-N` (N >= 2) that `taken` rejects, so
+/// documents whose conventional ids collide each get their own canvas.
+pub fn disambiguate(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(wanted) {
+        return wanted.to_string();
+    }
+    let mut n = 2_usize;
+    loop {
+        let id = format!("{wanted}-{n}");
+        if !taken(&id) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
 /// Source URL of a document under `base` (`.md` dropped, other files kept).
 pub fn source_url(base: &str, rel_path: &str) -> String {
     if base.is_empty() {
@@ -238,9 +254,22 @@ mod tests {
     }
 
     #[test]
+    fn disambiguate_suffixes_taken_ids() {
+        assert_eq!(disambiguate("a-b", |_| false), "a-b");
+        assert_eq!(disambiguate("a-b", |id| id == "a-b"), "a-b-2");
+        assert_eq!(
+            disambiguate("a-b", |id| id == "a-b" || id == "a-b-2"),
+            "a-b-3"
+        );
+    }
+
+    #[test]
     fn source_urls_drop_md() {
         let base = "https://sb.example:8443/";
-        assert_eq!(source_url(base, "wedding/nz.md"), "https://sb.example:8443/wedding/nz");
+        assert_eq!(
+            source_url(base, "wedding/nz.md"),
+            "https://sb.example:8443/wedding/nz"
+        );
         assert_eq!(source_url("https://x", "a.md"), "https://x/a");
         assert_eq!(source_url("", "a.md"), "");
     }
@@ -261,10 +290,7 @@ mod tests {
 
     #[test]
     fn header_goes_under_first_h1() {
-        assert_eq!(
-            insert_header("# T\n\nbody\n", "*h*"),
-            "# T\n*h*\n\nbody\n"
-        );
+        assert_eq!(insert_header("# T\n\nbody\n", "*h*"), "# T\n*h*\n\nbody\n");
         assert_eq!(insert_header("# T\nbody", "*h*"), "# T\n*h*\n\nbody");
         assert_eq!(insert_header("# T\n", "*h*"), "# T\n*h*\n");
         assert_eq!(insert_header("no heading", "*h*"), "*h*\n\nno heading");
@@ -300,8 +326,16 @@ mod tests {
     #[test]
     fn index_groups_by_folder() {
         let entries = [
-            IndexEntry { rel_path: "README.md", title: "Procedures", canvas_id: "p-readme" },
-            IndexEntry { rel_path: "wedding/nz.md", title: "NZ", canvas_id: "wedding-nz" },
+            IndexEntry {
+                rel_path: "README.md",
+                title: "Procedures",
+                canvas_id: "p-readme",
+            },
+            IndexEntry {
+                rel_path: "wedding/nz.md",
+                title: "NZ",
+                canvas_id: "wedding-nz",
+            },
         ];
         let body = render_index_body("procedures", "https://sb/", &entries);
         assert_eq!(
