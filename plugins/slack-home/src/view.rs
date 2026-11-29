@@ -16,7 +16,8 @@ pub const MAX_ITEMS_PER_SECTION: usize = 50;
 pub struct HomeConfig {
     /// User the tab is published for when the caller gives none.
     pub default_user_id: Option<String>,
-    /// If non-empty, only these Slack user IDs may be targeted.
+    /// Slack user IDs that may be targeted besides `default_user_id`.
+    /// Empty means only `default_user_id`: targets are closed by default.
     pub allowed_user_ids: Vec<String>,
     /// Header shown at the top of the tab.
     pub title: Option<String>,
@@ -70,9 +71,13 @@ pub fn resolve_user(args: &PublishArgs) -> Result<String, String> {
     if !user.chars().all(|c| c.is_ascii_alphanumeric()) || user.is_empty() {
         return Err(format!("invalid Slack user id: {user:?}"));
     }
-    let allow = &args.config.allowed_user_ids;
-    if !allow.is_empty() && !allow.iter().any(|a| a == &user) {
-        return Err(format!("user {user} is not in allowed_user_ids"));
+    let config = &args.config;
+    let allowed = config.default_user_id.as_deref().map(str::trim) == Some(user.as_str())
+        || config.allowed_user_ids.iter().any(|a| a.trim() == user);
+    if !allowed {
+        return Err(format!(
+            "user {user} is neither default_user_id nor in allowed_user_ids"
+        ));
     }
     Ok(user)
 }
@@ -163,11 +168,26 @@ mod tests {
     }
 
     #[test]
-    fn empty_config_is_fine() {
+    fn targets_are_closed_by_default() {
+        // No allowlist and no default: nobody can be targeted.
         let a = args(json!({ "user_id": "U1", "sections": [] }));
-        assert_eq!(resolve_user(&a).unwrap(), "U1");
-        let v = build_view(&a);
-        assert_eq!(v["type"], "home");
+        assert!(resolve_user(&a).is_err());
+        // No allowlist: only the default user.
+        let config = json!({ "default_user_id": "U123" });
+        let own = args(json!({ "user_id": "U123", "sections": [], "__config": config }));
+        assert_eq!(resolve_user(&own).unwrap(), "U123");
+        let other = args(json!({ "user_id": "U0OTHER", "sections": [], "__config": config }));
+        assert!(resolve_user(&other).is_err());
+        // An allowlist adds to the default user.
+        let config = json!({ "default_user_id": "U123", "allowed_user_ids": ["U456"] });
+        let listed = args(json!({ "user_id": "U456", "sections": [], "__config": config }));
+        assert_eq!(resolve_user(&listed).unwrap(), "U456");
+    }
+
+    #[test]
+    fn empty_config_still_builds_a_view() {
+        let a = args(json!({ "user_id": "U1", "sections": [] }));
+        assert_eq!(build_view(&a)["type"], "home");
     }
 
     #[test]
