@@ -77,6 +77,18 @@ pub fn register_channel_map_fn(f: ChannelMapFn) {
     let _ = CHANNEL_MAP_FN.set(f);
 }
 
+/// The channels the registered factory gives `agent_alias`; none when the
+/// binary registered no factory.
+pub(crate) fn factory_channel_map(
+    config: &zeroclaw_config::schema::Config,
+    agent_alias: &str,
+) -> ChannelMap {
+    CHANNEL_MAP_FN
+        .get()
+        .map(|factory| factory(config, agent_alias))
+        .unwrap_or_default()
+}
+
 pub fn register_approval_channel_map_fn(f: ApprovalChannelMapFn) {
     let _ = APPROVAL_CHANNEL_MAP_FN.set(f);
 }
