@@ -918,10 +918,7 @@ async fn handle_socket(
         .channel_handles()
         .register_channel(WS_CHANNEL_KEY, approval_channel.clone());
 
-    let channel_names = zeroclaw_channels::orchestrator::register_channels_for_tools(
-        &config,
-        agent.channel_handles(),
-    );
+    let channel_names = agent.channel_handles().seed(&config);
     if !channel_names.is_empty() {
         ::zeroclaw_log::record!(
             INFO,

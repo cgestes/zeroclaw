@@ -10582,6 +10582,17 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             if !cfg!(feature = "gateway") {
                 bail!("{}", no_dashboard_in_build_message());
             }
+            // Without the daemon's channel server, an agent's dashboard chat
+            // gets that agent's channels built from config, and only those.
+            #[cfg(feature = "agent-runtime")]
+            zeroclaw_runtime::agent::loop_::register_channel_map_fn(Box::new(
+                |config, agent_alias| {
+                    zeroclaw_channels::orchestrator::build_channel_map_for_agent(
+                        config,
+                        agent_alias,
+                    )
+                },
+            ));
             match gateway_command {
                 Some(zeroclaw::GatewayCommands::Restart {
                     port,

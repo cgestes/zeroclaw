@@ -1723,36 +1723,11 @@ pub async fn run_gateway_with_plugin_webhooks(
                         list_deferred_mcp_specs: true,
                     })
                     .await;
-                    let channel_names =
-                        zeroclaw_channels::orchestrator::register_channels_for_tools(
-                            &config,
-                            &zeroclaw_runtime::agent::agent::AgentChannelHandles::new(
-                                agent_alias.as_str(),
-                                assembled.ask_user_handle.clone(),
-                                assembled.channel_room_handle.clone(),
-                                assembled.reaction_handle.clone(),
-                                assembled.poll_handle.clone(),
-                                assembled.escalate_handle.clone(),
-                            ),
-                        );
-                    if !channel_names.is_empty() {
-                        ::zeroclaw_log::record!(
-                            INFO,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"count": channel_names.len()})),
-                            &format!(
-                                "Registered {} channel(s) for dashboard agent",
-                                channel_names.len()
-                            ),
-                        );
-                    }
-                    // Listing-only registry: no turn runs against it, so the
-                    // deferred-MCP prompt section and activation handle returned by
-                    // `assemble` have no consumer here (live gateway chat resolves
-                    // its tools inside process_message).
+                    // Listing-only registry: no turn runs against it, so its
+                    // channel handles stay empty (a tool's spec doesn't read
+                    // them), and the deferred-MCP prompt section and activation
+                    // handle returned by `assemble` have no consumer here (live
+                    // gateway chat resolves its tools inside process_message).
                     (assembled.registry.into_inner(), assembled.delegate_handle)
                 }
                 Err(e) => {

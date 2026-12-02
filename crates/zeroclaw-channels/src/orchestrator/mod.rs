@@ -14316,7 +14316,7 @@ pub(crate) fn wecom_ws_external_peers(config: &Config, alias: &str) -> Vec<Strin
 ///
 /// Note the deliberate asymmetry with `collect_configured_channels`: plugin
 /// channels are constructed asynchronously, so the synchronous
-/// `build_channel_map` and `register_channels_for_tools` surfaces cannot see
+/// `build_channel_map` and `build_channel_map_for_agent` surfaces cannot see
 /// them. Nostr already has this shape. The consequence is that channel-addressed
 /// *tools* cannot target a plugin channel yet; inbound and outbound delivery
 /// through the supervised listener are unaffected. Closing that gap means making
@@ -14480,6 +14480,9 @@ struct ActiveChannelAliases {
     /// deliver approval replies, but remain absent from the agent ownership map
     /// for ordinary traffic.
     approval_route_bindings: HashSet<String>,
+    /// When building one agent's channels, that agent's bindings: only the
+    /// channels they cover are built (`keep_to_agent`).
+    only_agent: Option<Vec<String>>,
 }
 
 impl ActiveChannelAliases {
@@ -14487,9 +14490,35 @@ impl ActiveChannelAliases {
     /// route, or when no explicit agent bindings exist and legacy "accept all
     /// enabled channels" mode applies.
     fn contains(&self, channel_ref: &str) -> bool {
-        self.all_known_bindings.is_empty()
+        let active = self.all_known_bindings.is_empty()
             || self.enabled_bindings.contains(channel_ref)
-            || self.approval_route_bindings.contains(channel_ref)
+            || self.approval_route_bindings.contains(channel_ref);
+        active
+            && self.only_agent.as_ref().is_none_or(|bindings| {
+                self.all_known_bindings.is_empty()
+                    || bindings.iter().any(|binding| {
+                        zeroclaw_config::schema::channel_binding_covers(binding, channel_ref)
+                    })
+            })
+    }
+
+    /// Keep to the channels `agent_alias` may use (none for an unknown or
+    /// disabled agent), so collection builds only that agent's.
+    fn keep_to_agent(&mut self, config: &Config, agent_alias: &str) {
+        self.only_agent = Some(
+            config
+                .agents
+                .get(agent_alias)
+                .filter(|agent| agent.enabled)
+                .map(|agent| {
+                    agent
+                        .channels
+                        .iter()
+                        .map(|c| c.as_str().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
     }
 
     /// True when bindings exist somewhere in the config but every owner is
@@ -14561,6 +14590,7 @@ impl ActiveChannelAliases {
                 .flat_map(|a| a.channels.iter().map(|c| c.as_str().to_string()))
                 .collect(),
             approval_route_bindings,
+            only_agent: None,
         }
     }
 }
@@ -14573,12 +14603,14 @@ pub fn build_channel_map(
     configured_channel_map(&configured)
 }
 
+/// `agent_alias`'s channels, built from `config`: only that agent's are
+/// built.
 pub fn build_channel_map_for_agent(
     config: &Config,
     agent_alias: &str,
 ) -> HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>> {
-    let available = build_channel_map(config);
-    config.agent_channel_map(agent_alias, &available)
+    let built = configured_channel_map(&collect_agent_channels(config, agent_alias));
+    config.agent_channel_map(agent_alias, &built)
 }
 
 pub fn live_channel_map_for_agent(
@@ -14610,17 +14642,6 @@ pub fn build_local_rpc_session_channels(
 ) -> HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>> {
     let snapshot = config.read().clone();
     live_channel_map_for_agent(&snapshot, &agent_alias)
-}
-
-/// Fill an agent's tool `handles` with its configured channels, and only
-/// those (`AgentChannelHandles::fill`). Returns their names.
-pub fn register_channels_for_tools(
-    config: &Config,
-    handles: &zeroclaw_runtime::agent::agent::AgentChannelHandles,
-) -> Vec<String> {
-    let config_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
-    let configured = collect_configured_channels(&config_arc, "", &[], None, None, None);
-    handles.fill(config, &configured_channel_map(&configured))
 }
 
 /// Resolve the `transcription_provider` configured on the enabled agent that
@@ -14872,6 +14893,23 @@ fn collect_configured_channels(
         sop_engine,
         sop_audit,
         sop_driver_sink,
+        None,
+    )
+}
+
+/// Build `agent_alias`'s configured channels, and only those.
+fn collect_agent_channels(config: &Config, agent_alias: &str) -> Vec<ConfiguredChannel> {
+    let config_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+    let authority = zeroclaw_runtime::LiveConfigAuthority::new(config_arc.snapshot());
+    collect_configured_channels_with_authority(
+        &config_arc,
+        &authority,
+        "",
+        &[],
+        None,
+        None,
+        None,
+        Some(agent_alias),
     )
 }
 
@@ -14883,6 +14921,7 @@ fn collect_configured_channels_with_authority(
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    agent: Option<&str>,
 ) -> Vec<ConfiguredChannel> {
     let _ = authority;
     let _ = matrix_skip_context;
@@ -14897,7 +14936,10 @@ fn collect_configured_channels_with_authority(
     // outlive the function capture `config_arc.clone()`.
     let config = config_arc.read();
 
-    let active_channel_aliases = ActiveChannelAliases::compute(&config);
+    let mut active_channel_aliases = ActiveChannelAliases::compute(&config);
+    if let Some(agent) = agent {
+        active_channel_aliases.keep_to_agent(&config, agent);
+    }
 
     if active_channel_aliases.disabled_owners_exist() {
         let skipped: Vec<&String> = active_channel_aliases.all_known_bindings.iter().collect();
@@ -17516,6 +17558,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     sop_engine.clone(),
                     sop_audit.clone(),
                     sop_driver_sink.clone(),
+                    None,
                 );
 
             #[cfg(feature = "channel-nostr")]
@@ -22679,6 +22722,70 @@ temperature = 0.3
         assert!(
             family("unknown").fill(&config, &available).is_empty(),
             "an unknown agent reaches nothing"
+        );
+    }
+
+    /// Two agents in one daemon with a Telegram bot each, as configured.
+    fn two_telegram_agents() -> Config {
+        let mut config = Config::default();
+        for alias in ["family", "personal"] {
+            config.channels.telegram.insert(
+                alias.into(),
+                zeroclaw_config::schema::TelegramConfig {
+                    enabled: true,
+                    bot_token: "123:abc".into(),
+                    ..Default::default()
+                },
+            );
+            config.agents.insert(
+                alias.into(),
+                daemon_factory_agent(&[&format!("telegram.{alias}")], true),
+            );
+        }
+        config
+    }
+
+    #[test]
+    fn building_an_agents_channels_builds_only_its_own() {
+        let config = two_telegram_agents();
+        let built: Vec<Option<String>> = collect_agent_channels(&config, "family")
+            .into_iter()
+            .map(|channel| channel.alias)
+            .collect();
+        assert_eq!(
+            built,
+            [Some("family".to_string())],
+            "the other agent's bot isn't built"
+        );
+        let mut keys: Vec<String> = build_channel_map_for_agent(&config, "family")
+            .into_keys()
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["telegram", "telegram.family"]);
+    }
+
+    #[test]
+    fn keeping_to_an_agent_matches_its_bindings_as_channels_are_named() {
+        let mut config = Config::default();
+        config.agents.insert(
+            "home".into(),
+            daemon_factory_agent(&["nextcloud_talk.home"], true),
+        );
+        config.agents.insert(
+            "other".into(),
+            daemon_factory_agent(&["telegram.other"], true),
+        );
+        let mut active = ActiveChannelAliases::compute(&config);
+        active.keep_to_agent(&config, "home");
+        assert!(
+            active.contains("nextcloud_talk.home"),
+            "a two-word type is the agent's own channel"
+        );
+        assert!(!active.contains("telegram.other"));
+        active.keep_to_agent(&config, "nobody");
+        assert!(
+            !active.contains("nextcloud_talk.home"),
+            "an unknown agent builds nothing"
         );
     }
 
