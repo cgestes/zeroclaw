@@ -974,6 +974,7 @@ cli-security-status-approvals = Approvals:  medium-risk approval required: {$med
 cli-security-status-sandbox = Sandbox:    requested {$requested}, active {$active} ({$description})
 cli-security-status-sandbox-description-docker-runtime = Docker runtime container isolation (runtime.kind = "docker"; no additional sandbox wrapper)
 cli-security-status-sandbox-description-firejail-args-rejected = Firejail selected, but firejail_args were rejected; commands are blocked ({$reason})
+cli-security-status-sandbox-description-blocked = {$requested} requested but not available; commands are blocked (sandbox_backend = "auto" falls back to application-layer security)
 cli-security-firejail-args-error-empty = firejail_args rejected: an entry is empty
 cli-security-firejail-args-error-whitespace = firejail_args rejected: {$arg} has leading or trailing whitespace
 cli-security-firejail-args-error-not-option = firejail_args rejected: {$arg} is not a Firejail option; write each option as one `--option` or `--option=value` entry
@@ -989,6 +990,7 @@ cli-security-status-warning-sandbox-disabled = sandboxing is disabled for this a
 cli-security-status-warning-optional-sandbox-disabled-docker-runtime = additional OS sandboxing is disabled; Docker runtime containment remains active
 cli-security-status-warning-sandbox-none = active sandbox is application-layer only
 cli-security-status-warning-sandbox-fallback = requested sandbox backend `{$requested}` fell back to `{$active}`
+cli-security-status-warning-sandbox-blocked = requested sandbox backend `{$requested}` is not available; commands are blocked
 cli-security-status-warning-workspace-not-restricted = workspace-only filesystem policy is disabled
 cli-security-status-warning-shell-env-passthrough = {$count} shell environment variable(s) are passed through
 cli-security-status-warning-secrets-unencrypted = config secret encryption is disabled

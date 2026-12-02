@@ -371,7 +371,8 @@ pub struct SecurityPolicy {
     /// inherits the global default at the call site.
     pub sandbox_enabled: Option<bool>,
     /// Sandbox backend identifier (e.g. `"firejail"`, `"landlock"`).
-    /// `None` inherits the global default.
+    /// `None` inherits the global default. A named backend is required: when it
+    /// can't be used, commands are blocked rather than run without it.
     pub sandbox_backend: Option<String>,
     /// Extra arguments forwarded to firejail when `sandbox_backend`
     /// resolves to `"firejail"`.
