@@ -1576,6 +1576,16 @@ pub async fn handle_api_cli_tools(
     Json(serde_json::json!({"cli_tools": tools})).into_response()
 }
 
+pub(super) fn telegram_bot_id(token: &str) -> Option<u64> {
+    let (id, secret) = token.split_once(':')?;
+    if secret.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    id.parse::<std::num::NonZeroU64>()
+        .ok()
+        .map(std::num::NonZeroU64::get)
+}
+
 /// GET /api/channels — list configured channels with status
 pub async fn handle_api_channels(
     State(state): State<AppState>,
@@ -1602,7 +1612,7 @@ pub async fn handle_api_channels(
             } else {
                 ("not_compiled", "unavailable")
             };
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "name": composite,
                 "type": info.channel_type,
                 "alias": info.alias,
@@ -1614,7 +1624,14 @@ pub async fn handle_api_channels(
                 "last_message_at": null,
                 "health": health_status,
                 "readiness": readiness,
-            })
+            });
+            if info.channel_type == "telegram"
+                && let Some(channel) = config.channels.telegram.get(&info.alias)
+                && let Some(id) = telegram_bot_id(&channel.bot_token)
+            {
+                row["telegram_bot_id"] = serde_json::json!(id);
+            }
+            row
         })
         .collect();
 
@@ -4081,6 +4098,30 @@ pub(crate) mod tests {
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn api_channels_identifies_an_existing_telegram_bot_without_its_token() {
+        let mut config = config_with_telegram("legacy");
+        config.gateway.require_pairing = false;
+        config
+            .channels
+            .telegram
+            .get_mut("legacy")
+            .unwrap()
+            .bot_token = "12345:fixture-private-suffix".into();
+        let response = handle_api_channels(State(test_state(config)), HeaderMap::new())
+            .await
+            .into_response();
+        let json = response_json(response).await;
+        let channel = json["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "telegram.legacy")
+            .unwrap();
+        assert_eq!(channel["telegram_bot_id"], 12345);
+        assert!(!json.to_string().contains("fixture-private-suffix"));
     }
 
     fn first_channel_info(

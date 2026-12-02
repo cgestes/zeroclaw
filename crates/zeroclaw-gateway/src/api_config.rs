@@ -745,18 +745,135 @@ fn reject_masked_secret_value(
 /// `zeroclaw channel bind-<type> <identity> --alias <alias>`: authorize an
 /// operator-named identity on one channel alias without the in-chat
 /// `/bind <code>` round trip.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct ChannelBindBody {
     pub channel_type: String,
     pub alias: String,
     pub identity: String,
+    pub space_bot: Option<SpaceTelegramBot>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub struct SpaceTelegramBot {
+    agent: String,
+    token: String,
+}
+
+fn another_telegram_alias_uses(
+    config: &zeroclaw_config::schema::Config,
+    alias: &str,
+    id: u64,
+) -> bool {
+    config
+        .channels
+        .telegram
+        .iter()
+        .any(|(name, c)| name != alias && super::api::telegram_bot_id(&c.bot_token) == Some(id))
+}
+
+/// Osom creates aliases from Telegram IDs. Check the current config inside
+/// the patch transaction in case another writer claimed the bot after discovery.
+fn check_new_space_bot(
+    config: &zeroclaw_config::schema::Config,
+    path: &str,
+    token: &str,
+) -> Result<(), ConfigApiError> {
+    let Some(alias) = path
+        .strip_prefix("channels.telegram.")
+        .and_then(|s| s.strip_suffix(".bot_token"))
+    else {
+        return Ok(());
+    };
+    let Some(id) = alias
+        .strip_prefix("osom_bot_")
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return Ok(());
+    };
+    let changed = || {
+        ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "This bot’s channel or assignment changed",
+        )
+    };
+    let channel = format!("telegram.{alias}");
+    if super::api::telegram_bot_id(token) != Some(id)
+        || another_telegram_alias_uses(config, alias, id)
+        || config.channels.telegram.get(alias).is_some_and(|row| {
+            !row.bot_token.is_empty() && super::api::telegram_bot_id(&row.bot_token) != Some(id)
+        })
+        || config
+            .agents
+            .values()
+            .filter(|a| a.channels.iter().any(|c| c.as_str() == channel))
+            .count()
+            > 1
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+impl SpaceTelegramBot {
+    /// Check routing and the public bot ID under the same writer as the peer grant.
+    fn refresh(
+        &self,
+        config: &mut zeroclaw_config::schema::Config,
+        alias: &str,
+    ) -> Result<Option<String>, ConfigApiError> {
+        let changed = || {
+            ConfigApiError::new(
+                ConfigApiCode::ConfigChangedExternally,
+                "The Telegram bot or its owning agent changed",
+            )
+        };
+        let channel = format!("telegram.{alias}");
+        let explicit = config.agents.values().any(|a| !a.channels.is_empty());
+        let owned = if explicit {
+            config.agent_for_channel(&channel) == Some(self.agent.as_str())
+                && !config.agents.iter().any(|(name, row)| {
+                    name != &self.agent && row.channels.iter().any(|c| c.as_str() == channel)
+                })
+        } else {
+            config
+                .agents
+                .get("default")
+                .filter(|a| a.enabled)
+                .map(|_| "default")
+                .or_else(|| {
+                    config
+                        .agents
+                        .iter()
+                        .filter(|(_, a)| a.enabled)
+                        .map(|(k, _)| k.as_str())
+                        .min()
+                })
+                == Some(self.agent.as_str())
+        };
+        let id = super::api::telegram_bot_id(&self.token).ok_or_else(changed)?;
+        if !owned || another_telegram_alias_uses(config, alias, id) {
+            return Err(changed());
+        }
+        let bot = config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .filter(|c| c.enabled && super::api::telegram_bot_id(&c.bot_token) == Some(id))
+            .ok_or_else(changed)?;
+        if bot.bot_token == self.token {
+            return Ok(None);
+        }
+        bot.bot_token.clone_from(&self.token);
+        Ok(Some(format!("channels.telegram.{alias}.bot_token")))
+    }
 }
 
 /// POST /api/channels/bind — add an inbound identity to a pairing channel's
 /// allowlist. Shares the exact bind core the CLI uses
-/// (`bind_channel_identity_into`), writes ONLY to
-/// `peer_groups.<type>_<alias>.external_peers`, and is gated by the same
+/// (`bind_channel_identity_into`), merges into the channel’s peer group and can refresh a space bot token in the same commit.
+/// It is gated by the same
 /// bearer auth as every other config write. Publishes the shared config,
 /// drains the supervised channel generation and schedules daemon reload
 /// without requiring an in-chat `/bind` message.
@@ -812,6 +929,20 @@ pub async fn handle_api_channel_bind(
         ));
     }
 
+    let token_path = match &body.space_bot {
+        None => None,
+        Some(bot) if channel_type == "telegram" => match bot.refresh(&mut working, alias) {
+            Ok(path) => path,
+            Err(error) => return error_response(error),
+        },
+        Some(_) => {
+            return error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "Expected a Telegram channel",
+            ));
+        }
+    };
+
     let target = match zeroclaw_channels::orchestrator::bind_channel_identity_into(
         &mut working,
         channel_type,
@@ -829,61 +960,48 @@ pub async fn handle_api_channel_bind(
 
     let channel = format!("{channel_type}.{alias}");
 
-    // The writer picks its target by the group's `channel` field, so the
-    // destination may be any key, not the conventional `<type>_<alias>`.
-    // Reporting the conventional name would name a group that need not exist.
-    let Some(group) = target else {
-        // Name the group that actually carries the grant, including a bare
-        // type-wide one. Falling back to the conventional `<type>_<alias>` key
-        // named a block that need not exist and sent operators to edit it.
-        let source = zeroclaw_channels::orchestrator::channel_authorizing_group_key(
-            &working,
-            channel_type,
-            alias,
-            &body.identity,
-        )
+    let already_bound = target.is_none();
+    let mut paths: Vec<String> = token_path.into_iter().collect();
+    if let Some(group) = &target {
+        paths.push(format!("peer_groups.{group}.external_peers"));
+    }
+    let group = target
+        .or_else(|| {
+            zeroclaw_channels::orchestrator::channel_authorizing_group_key(
+                &working,
+                channel_type,
+                alias,
+                &body.identity,
+            )
+        })
         .or_else(|| {
             zeroclaw_channels::orchestrator::channel_peer_group_key(&working, channel_type, alias)
         });
-        return Json(serde_json::json!({
-            "saved": false,
-            "already_bound": true,
-            "group": source,
-            "channel": channel,
-        }))
+    if paths.is_empty() {
+        return Json(
+            serde_json::json!({"saved":false,"already_bound":true,"group":group,"channel":channel}),
+        )
         .into_response();
-    };
-
-    // Persist only the refreshed peer policy while retaining the writer and
-    // generation completion even if the HTTP caller disconnects.
-    // Incremental: only `peer_groups` is applied onto the current on-disk
-    // document, so the rest of this snapshot, which is still whatever this
-    // handle last saw, cannot drop another writer's keys. A full `save` here
-    // wrote the whole stale snapshot back. A direct peer-group mutation is not
-    // dirty-tracked, so the explicit `mark_dirty` is what makes `save_dirty`
-    // write it at all, and it materializes a brand-new table the same way.
-    // Then swap the shared in-memory config so the channel authorizes live.
-    // The bind writes exactly one path; a peer group that did not exist
-    // before is the creation it is. Authorized before the save below.
+    }
     let before = state.config.read().clone();
-    let external_peers = format!("peer_groups.{group}.external_peers");
     let authorization = match authorize_config_write(
         &principal,
-        ConfigWriteSet::by_effect(&before, &working, [external_peers.as_str()]),
+        ConfigWriteSet::by_effect(&before, &working, paths.iter().map(String::as_str)),
         &_cfg_guard,
     ) {
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
-
-    working.mark_dirty(&external_peers);
+    for path in paths {
+        working.mark_dirty(&path);
+    }
     if let Err(error) = persist_and_swap(&state, authorization, working, _cfg_guard).await {
         return error;
     }
 
     Json(serde_json::json!({
         "saved": true,
-        "already_bound": false,
+        "already_bound": already_bound,
         "group": group,
         "channel": channel,
     }))
@@ -2730,6 +2848,9 @@ pub async fn handle_patch(
                     }
                 };
                 if let Err(e) = reject_masked_secret_value(&path, is_sensitive, &value_str) {
+                    return error_response(e.with_op_index(idx));
+                }
+                if let Err(e) = check_new_space_bot(&working, &path, &value_str) {
                     return error_response(e.with_op_index(idx));
                 }
                 if let Err(e) = working.set_prop_persistent(&path, &value_str) {
@@ -6575,6 +6696,89 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    async fn patch_refuses_to_create_a_second_listener_for_an_existing_space_bot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = config_with_telegram_alias(&tmp, "existing");
+        config
+            .channels
+            .telegram
+            .get_mut("existing")
+            .unwrap()
+            .bot_token = "12345:existing-fixture".into();
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(handle_patch(State(state.clone()), None, HeaderMap::new(),
+            axum::Json(serde_json::json!([{"op":"add","path":"/channels/telegram/osom_bot_12345/bot_token","value":"12345:new-fixture"}]))).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!json.to_string().contains("new-fixture"));
+        assert_eq!(state.config.read().channels.telegram.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn space_bot_reconnect_checks_ownership_and_rotates_the_same_bot_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = config_with_telegram_alias(&tmp, "original");
+        let owned = "telegram.original";
+        config
+            .channels
+            .telegram
+            .get_mut("original")
+            .unwrap()
+            .bot_token = "12345:original-fixture".into();
+        config.agents.entry("ced".into()).or_default().channels =
+            vec![owned.into(), "slack.main".into()];
+        let group = zeroclaw_config::multi_agent::PeerGroupConfig {
+            channel: owned.into(),
+            external_peers: vec!["111111".into(), "222222".into()],
+            ..Default::default()
+        };
+        config.peer_groups.insert("custom".into(), group);
+        config.save().await.unwrap();
+        let state = test_state(config);
+        for (agent, token, identity, expected) in [
+            ("family", "12345:rotated-fixture", "333333", 409),
+            ("ced", "54321:wrong-bot", "333333", 409),
+            ("ced", "12345:rotated-fixture", "111111", 200),
+            ("ced", "12345:rotated-fixture", "333333", 200),
+        ] {
+            let (status, json) = response_json(
+                handle_api_channel_bind(
+                    State(state.clone()),
+                    None,
+                    axum::Json(ChannelBindBody {
+                        channel_type: "telegram".into(),
+                        alias: "original".into(),
+                        identity: identity.into(),
+                        space_bot: Some(SpaceTelegramBot {
+                            agent: agent.into(),
+                            token: token.into(),
+                        }),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status.as_u16(), expected, "{json}");
+            assert!(!json.to_string().contains(token));
+            let current = state.config.read();
+            let expected_token = if expected == 200 {
+                "12345:rotated-fixture"
+            } else {
+                "12345:original-fixture"
+            };
+            assert_eq!(
+                current.channels.telegram["original"].bot_token,
+                expected_token
+            );
+            assert_eq!(current.channels.telegram.len(), 1);
+            assert_eq!(current.agents["ced"].channels.len(), 2);
+        }
+        let current = state.config.read();
+        assert_eq!(current.peer_groups["custom"].external_peers.len(), 3);
+        assert!(!current.peer_groups.contains_key("telegram_original"));
+    }
+
     /// Trust-boundary regression: the bind route must reject an
     /// unauthenticated request before any config mutation. Pairing is
     /// required and no token is presented, so the handler returns 401 and
@@ -6652,6 +6856,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "ghost".to_string(),
                     identity: "123456789".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
@@ -6699,6 +6904,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "alerts".to_string(),
                     identity: "123456789".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
@@ -6750,6 +6956,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "alerts".to_string(),
                     identity: "123456789".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
@@ -6796,6 +7003,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "alerts".to_string(),
                     identity: "123456789".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
@@ -6848,6 +7056,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "alerts".to_string(),
                     identity: "999999999".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
@@ -6896,6 +7105,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "alerts".to_string(),
                     identity: "123456789".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
@@ -6947,6 +7157,7 @@ mod tests {
                         channel_type: "telegram".to_string(),
                         alias: "alerts".to_string(),
                         identity: "123456789".to_string(),
+                        space_bot: None,
                     }),
                 )
                 .await,
@@ -7011,6 +7222,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "alerts".to_string(),
                     identity: "123456789".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
@@ -7072,6 +7284,7 @@ mod tests {
                     channel_type: "telegram".to_string(),
                     alias: "alerts".to_string(),
                     identity: "123456789".to_string(),
+                    space_bot: None,
                 }),
             )
             .await,
