@@ -52,7 +52,7 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode."
+        "Read file contents with line numbers. Supports partial reading via offset and limit. A PDF comes back as a document to read, on models that read PDFs. Other binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .xlsx/.docx); offset/limit are ignored in that mode."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -223,6 +223,23 @@ impl FileReadTool {
                 });
             }
         };
+
+        if encoding == "utf8" && zeroclaw_providers::pdf_input::looks_like_pdf(&bytes) {
+            // The PDF goes to the model as a document, not as text: it is
+            // declared as an attachment, and multimodal preparation sends it
+            // as a document part to a model that reads PDFs, or notes in this
+            // result that the model cannot. The `File:` line keeps the path
+            // visible, as image_info's does.
+            let resolved_display = resolved_path.display().to_string();
+            return Ok(ToolResult::ok(format!(
+                "File: {resolved_display}\nFormat: pdf\nSize: {} bytes",
+                bytes.len()
+            ))
+            .with_attachment(zeroclaw_api::media::RenderedMarker {
+                target: resolved_display,
+                kind: zeroclaw_api::media::MarkerKind::Pdf,
+            }));
+        }
 
         if encoding == "base64" {
             // Binary read: return raw bytes base64-encoded. Line numbering and
@@ -1065,13 +1082,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_read_rejects_pdf_without_rag_pdf() {
+    async fn file_read_declares_a_pdf_as_an_attachment() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().to_path_buf();
 
-        // Minimal PDF-looking bytes: valid header followed by invalid UTF-8 and
-        // a NUL byte so the non-UTF-8 path triggers the binary heuristic now
-        // that pdf-extract is gone.
+        // A PDF header followed by invalid UTF-8 and a NUL byte, as real
+        // PDFs' compressed streams are.
         let pdf: Vec<u8> =
             b"%PDF-1.4\n\x80\x00\xFF\xFE\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
         tokio::fs::write(dir.join("doc.pdf"), &pdf).await.unwrap();
@@ -1079,19 +1095,23 @@ mod tests {
         let tool = test_tool(dir.clone());
         let result = tool.execute(json!({"path": "doc.pdf"})).await.unwrap();
 
-        assert!(
-            !result.success,
-            "pdf read must fail without rag-pdf, got output: {:?}",
-            result.output
+        assert!(result.success, "pdf read must succeed: {:?}", result.error);
+        let resolved = tokio::fs::canonicalize(dir.join("doc.pdf")).await.unwrap();
+        assert_eq!(
+            result.output.attachments(),
+            [zeroclaw_api::media::RenderedMarker {
+                target: resolved.display().to_string(),
+                kind: zeroclaw_api::media::MarkerKind::Pdf,
+            }]
         );
-        let err = result.error.as_deref().unwrap_or_default();
+        let text = result.output.as_str();
+        assert!(text.contains("Format: pdf"), "{text}");
         assert!(
-            err.contains("Binary file detected"),
-            "error must indicate binary rejection, got: {:?}",
-            result.error
+            text.contains(&format!("Size: {} bytes", pdf.len())),
+            "{text}"
         );
 
-        // Base64 path still works.
+        // Base64 still returns the raw bytes.
         let result = tool
             .execute(json!({"path": "doc.pdf", "encoding": "base64"}))
             .await
@@ -1100,6 +1120,26 @@ mod tests {
             result.success,
             "base64 pdf read must succeed: {:?}",
             result.error
+        );
+        assert!(result.output.attachments().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_read_declares_an_ascii_only_pdf_too() {
+        // An uncompressed PDF can be valid UTF-8; it is still a document.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        tokio::fs::write(dir.join("plain.pdf"), b"%PDF-1.4\n%%EOF\n")
+            .await
+            .unwrap();
+
+        let tool = test_tool(dir.clone());
+        let result = tool.execute(json!({"path": "plain.pdf"})).await.unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            result.output.attachments()[0].kind,
+            zeroclaw_api::media::MarkerKind::Pdf
         );
     }
 

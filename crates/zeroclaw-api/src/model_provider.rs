@@ -898,6 +898,13 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Whether every reachable route for this model reads a PDF sent as a
+    /// document part. Runtime sends PDFs only when this holds, and otherwise
+    /// tells the model it cannot read them.
+    fn supports_pdf_input(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Explicit per-request policy. Unsupported adapters retain their batch path.
     async fn chat_with_tool_round_policy(
         &self,
@@ -1229,6 +1236,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
 
     fn supports_single_tool_rounds(&self, model: &str) -> bool {
         self.as_ref().supports_single_tool_rounds(model)
+    }
+
+    fn supports_pdf_input(&self, model: &str) -> bool {
+        self.as_ref().supports_pdf_input(model)
     }
 
     async fn chat_with_tool_round_policy(

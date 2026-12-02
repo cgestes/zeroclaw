@@ -3193,6 +3193,19 @@ impl ModelProvider for ReliableModelProvider {
             })
     }
 
+    fn supports_pdf_input(&self, model: &str) -> bool {
+        // A request may advance past the primary, so every candidate it can
+        // reach must read the PDF it carries.
+        !self.model_providers.is_empty()
+            && self.model_chain(model).iter().all(|model| {
+                self.model_providers.iter().all(|entry| {
+                    entry
+                        .provider()
+                        .supports_pdf_input(entry.served_model(model))
+                })
+            })
+    }
+
     fn capabilities(&self) -> crate::traits::ProviderCapabilities {
         let mut capabilities = self
             .model_providers
@@ -14129,6 +14142,62 @@ mod tests {
     // Vision must be safe for every provider the request can reach. Unlike
     // native tools, a fallback cannot recover after receiving an unsupported
     // image payload, so mixed chains report non-vision at the outer gate.
+    #[test]
+    fn supports_pdf_input_requires_every_fallback_to_read_pdfs() {
+        struct PdfMock(bool);
+
+        #[async_trait]
+        impl ModelProvider for PdfMock {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+
+            fn supports_pdf_input(&self, _model: &str) -> bool {
+                self.0
+            }
+        }
+        impl ::zeroclaw_api::attribution::Attributable for PdfMock {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "PdfMock"
+            }
+        }
+
+        let chain = |primary: bool, fallback: bool| {
+            ReliableModelProvider::new(
+                "test",
+                vec![
+                    (
+                        "primary".into(),
+                        Box::new(PdfMock(primary)) as Box<dyn ModelProvider>,
+                    ),
+                    (
+                        "fallback".into(),
+                        Box::new(PdfMock(fallback)) as Box<dyn ModelProvider>,
+                    ),
+                ],
+                0,
+                0,
+            )
+        };
+
+        assert!(chain(true, true).supports_pdf_input("model"));
+        assert!(!chain(true, false).supports_pdf_input("model"));
+        assert!(!chain(false, true).supports_pdf_input("model"));
+    }
+
     #[test]
     fn supports_vision_requires_every_fallback_to_support_images() {
         struct VisionMock(bool);

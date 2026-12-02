@@ -57,6 +57,10 @@ pub enum MarkerKind {
     Video,
     /// A `[Document: name] <target>`, deliberately not an image.
     Document,
+    /// A `[PDF:<target>]` a tool asks the model to read: a local PDF that
+    /// multimodal preparation sends as a document part to a model that reads
+    /// PDFs, for the user turn that produced it. Channels never render it.
+    Pdf,
 }
 
 impl MarkerKind {
