@@ -1,7 +1,7 @@
 use crate::cron::types::persistence_ties_output;
 use crate::cron::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
-    next_run_for_schedule, schedule_cron_expression, validate_delivery_config, validate_schedule,
+    next_run_for_schedule, schedule_cron_expression, validate_schedule,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -179,12 +179,14 @@ pub(super) fn add_shell_job_with_format<G>(
     name: Option<String>,
     schedule: Schedule,
     command: &str,
-    delivery: Option<DeliveryConfig>,
+    mut delivery: Option<DeliveryConfig>,
     shell_output_format: CronShellOutputFormat,
     authorize: impl FnOnce() -> Result<G>,
 ) -> Result<CronJob> {
     let now = Utc::now();
-    validate_delivery_config(delivery.as_ref())?;
+    if let Some(delivery) = delivery.as_mut() {
+        super::check_delivery(config, agent_alias, delivery)?;
+    }
     validate_schedule(&schedule, now)?;
     let next_run = next_run_for_schedule(&schedule, now)?;
     let id = Uuid::new_v4().to_string();
@@ -282,7 +284,10 @@ pub(crate) fn add_agent_job_bound(
 ) -> Result<CronJob> {
     let now = Utc::now();
     validate_schedule(&schedule, now)?;
-    validate_delivery_config(delivery.as_ref())?;
+    let mut delivery = delivery;
+    if let Some(delivery) = delivery.as_mut() {
+        super::check_delivery(config, agent_alias, delivery)?;
+    }
     let next_run = next_run_for_schedule(&schedule, now)?;
     let id = Uuid::new_v4().to_string();
     let expression = schedule_cron_expression(&schedule).unwrap_or_default();
@@ -1017,8 +1022,10 @@ fn update_job_authorized_with_owner<G>(
                      and restart the daemon."
                 );
             }
-            // Match add_*_job: announce delivery must include channel + to.
-            validate_delivery_config(Some(&delivery))?;
+            // Match add_*_job: announce delivery must include channel + to,
+            // through one of the job's own agent's channels.
+            let mut delivery = delivery;
+            super::check_delivery(config, new_owner.unwrap_or(&job.agent_alias), &mut delivery)?;
             redirects_run |= job.delivery != delivery;
             job.delivery = delivery;
         }
