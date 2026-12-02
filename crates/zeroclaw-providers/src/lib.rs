@@ -32,6 +32,7 @@ mod openai_reasoning;
 pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
+pub mod pdf_input;
 pub mod pricing;
 mod qwen_video;
 pub use qwen_video::with_video_read_policy;

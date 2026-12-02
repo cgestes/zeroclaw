@@ -1644,7 +1644,8 @@ fn discord_marker_label(kind: MarkerKind) -> &'static str {
         MarkerKind::Image => "IMAGE",
         MarkerKind::Audio => "AUDIO",
         MarkerKind::Video => "VIDEO",
-        MarkerKind::Document => "DOCUMENT",
+        // Discord never renders a PDF disposition; a PDF is a document.
+        MarkerKind::Document | MarkerKind::Pdf => "DOCUMENT",
     }
 }
 
