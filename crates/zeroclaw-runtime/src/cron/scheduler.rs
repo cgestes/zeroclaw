@@ -1570,6 +1570,23 @@ async fn deliver_if_configured(
         anyhow::Error::msg("delivery.to is required for announce mode")
     })?;
 
+    // Checked again as it goes out, whatever wrote the job (an older daemon,
+    // the database by hand, a declarative entry): a job announces only
+    // through its own agent's channels.
+    let owner = super::store::resolve_owning_agent(config, job).unwrap_or_default();
+    let mut delivery = delivery.clone();
+    if let Err(refused) = super::claim_delivery_channel(config, owner, &mut delivery) {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"job_id": job.id, "agent": owner, "channel": channel})),
+            "cron delivery refused: the channel is not one of the job's agent's channels"
+        );
+        return Err(refused);
+    }
+    let channel = delivery.channel.as_deref().unwrap_or(channel);
+
     deliver_announcement(
         config,
         channel,
@@ -1795,7 +1812,7 @@ async fn run_job_command_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cron::{self, DeliveryConfig};
+    use crate::cron::{self, CronJobPatch, DeliveryConfig};
     use crate::security::SecurityPolicy;
     use chrono::{Duration as ChronoDuration, Utc};
     use tempfile::TempDir;
@@ -4094,6 +4111,98 @@ mod tests {
             "At schedule job should be disabled after execution via reschedule"
         );
         assert_eq!(updated.last_status.as_deref(), Some("ok"));
+    }
+
+    /// `test_config` with a second agent: the test agent owns
+    /// `telegram.family`, `personal` owns `telegram.personal`.
+    async fn two_agents_config(tmp: &TempDir) -> Config {
+        let mut config = test_config(tmp).await;
+        config.agents.get_mut(TEST_AGENT).unwrap().channels = vec!["telegram.family".into()];
+        let mut personal = config.agents[TEST_AGENT].clone();
+        personal.channels = vec!["telegram.personal".into()];
+        config.agents.insert("personal".into(), personal);
+        config
+    }
+
+    fn announce(channel: &str) -> DeliveryConfig {
+        DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some(channel.into()),
+            to: Some("-1005709073161".into()),
+            ..DeliveryConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_never_announces_through_another_agents_channel() {
+        let tmp = TempDir::new().unwrap();
+        let config = two_agents_config(&tmp).await;
+        register_recording_delivery_fn();
+
+        // Made or changed through the store, by a tool or the API.
+        let made = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::Every { every_ms: 60_000 },
+            "remind",
+            SessionTarget::Isolated,
+            None,
+            Some(announce("telegram.personal")),
+            false,
+            None,
+            true,
+        );
+        assert!(
+            made.as_ref().is_err_and(|e| e.to_string().contains("can't deliver through 'telegram.personal'")),
+            "{made:?}"
+        );
+        let job = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::Every { every_ms: 60_000 },
+            "remind",
+            SessionTarget::Isolated,
+            None,
+            Some(announce("telegram")),
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            job.delivery.channel.as_deref(),
+            Some("telegram.family"),
+            "a bare type is the agent's only channel of it"
+        );
+        let moved = cron::update_job(
+            &config,
+            &job.id,
+            CronJobPatch {
+                delivery: Some(announce("telegram.personal")),
+                ..CronJobPatch::default()
+            },
+        );
+        assert!(moved.is_err(), "{moved:?}");
+        assert_eq!(
+            cron::get_job(&config, &job.id).unwrap().delivery.channel.as_deref(),
+            Some("telegram.family")
+        );
+
+        // Stored some other way (an older daemon, by hand): refused as it goes out.
+        let mut stored = test_job("echo ok");
+        stored.delivery = announce("telegram.personal");
+        let refused = deliver_if_configured(&config, &stored, "hello").await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.to_string().contains("can't deliver through 'telegram.personal'")),
+            "{refused:?}"
+        );
+        stored.delivery = announce("telegram.family");
+        assert_eq!(
+            deliver_if_configured(&config, &stored, "hello").await.unwrap(),
+            DeliveryDisposition::Delivered
+        );
     }
 
     #[tokio::test]

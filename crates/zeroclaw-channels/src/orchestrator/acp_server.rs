@@ -560,7 +560,7 @@ impl AcpServer {
                 let clients = super::collect_configured_channels(&live, "", &[], None, None, None);
                 Arc::new(super::configured_channel_map(&clients))
             });
-            for (name, channel) in super::channel_map_for_agent(config, agent_alias, &available) {
+            for (name, channel) in config.agent_channel_map(agent_alias, &available) {
                 ch.register_channel(name, channel);
             }
         }

@@ -803,10 +803,15 @@ impl std::fmt::Debug for ProviderSwitchConfig {
     }
 }
 
-/// Bundle of late-bound channel-map handles owned by an Agent. Cloning is
-/// cheap (Arc clones); the underlying maps are shared with the live tools.
+/// Bundle of late-bound channel-map handles owned by an Agent, for that
+/// agent only. Cloning is cheap (Arc clones); the underlying maps are shared
+/// with the live tools. Configured channels enter only through [`Self::fill`]
+/// and `loop_::refresh_channel_handles`, which keep to the agent's own
+/// ([`Config::agent_channel_map`]); [`Self::register_channel`] adds a
+/// session's own back-channel (ACP, the dashboard's approvals, RPC).
 #[derive(Clone, Default)]
 pub struct AgentChannelHandles {
+    agent_alias: String,
     pub ask_user: Option<tools::PerToolChannelHandle>,
     pub channel_room: Option<tools::PerToolChannelHandle>,
     pub reaction: tools::PerToolChannelHandle,
@@ -815,8 +820,46 @@ pub struct AgentChannelHandles {
 }
 
 impl AgentChannelHandles {
+    pub fn new(
+        agent_alias: impl Into<String>,
+        ask_user: Option<tools::PerToolChannelHandle>,
+        channel_room: Option<tools::PerToolChannelHandle>,
+        reaction: tools::PerToolChannelHandle,
+        poll: Option<tools::PerToolChannelHandle>,
+        escalate: Option<tools::PerToolChannelHandle>,
+    ) -> Self {
+        Self {
+            agent_alias: agent_alias.into(),
+            ask_user,
+            channel_room,
+            reaction,
+            poll,
+            escalate,
+        }
+    }
+
+    /// Add the channels of `available` this agent may use, and only those:
+    /// a tool must never reach another agent's channel. Returns their names,
+    /// sorted.
+    pub fn fill(
+        &self,
+        config: &Config,
+        available: &std::collections::HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>>,
+    ) -> Vec<String> {
+        let own = config.agent_channel_map(&self.agent_alias, available);
+        for handle in self.populated_handles().into_iter().flatten() {
+            let mut map = handle.write();
+            for (name, channel) in &own {
+                map.insert(name.clone(), Arc::clone(channel));
+            }
+        }
+        let mut names: Vec<String> = own.into_keys().collect();
+        names.sort();
+        names
+    }
+
     /// Return references to all populated per-tool channel handles.
-    fn populated_handles(&self) -> Vec<Option<&tools::PerToolChannelHandle>> {
+    pub(crate) fn populated_handles(&self) -> Vec<Option<&tools::PerToolChannelHandle>> {
         vec![
             self.ask_user.as_ref(),
             self.channel_room.as_ref(),
@@ -826,8 +869,10 @@ impl AgentChannelHandles {
         ]
     }
 
-    /// Register a channel into every populated handle so all channel-driven
-    /// tools can resolve it by name.
+    /// Register a session's own back-channel (ACP, the dashboard's
+    /// approvals, RPC) into every populated handle so all channel-driven
+    /// tools can resolve it by name. Configured channels go through
+    /// [`Self::fill`].
     pub fn register_channel(
         &self,
         name: impl Into<String>,
@@ -1473,8 +1518,11 @@ impl AgentBuilder {
             mcp_deferred_section: self.mcp_deferred_section.unwrap_or_default(),
             hook_runner: self.hook_runner,
             approval_manager: self.approval_manager,
+            channel_handles: AgentChannelHandles {
+                agent_alias: self.agent_alias.clone().unwrap_or_default(),
+                ..AgentChannelHandles::default()
+            },
             agent_alias: self.agent_alias.unwrap_or_default(),
-            channel_handles: AgentChannelHandles::default(),
             image_cache: zeroclaw_providers::multimodal::LocalImageCache::new(),
             provider_image_state: crate::agent::turn::ProviderImageState::default(),
             config_generation: self.config_generation,
@@ -1772,18 +1820,6 @@ impl Agent {
 
     pub fn channel_handles(&self) -> &AgentChannelHandles {
         &self.channel_handles
-    }
-
-    pub fn populate_channels(
-        &self,
-        channel_map: &std::collections::HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>>,
-    ) -> Vec<String> {
-        let mut names = Vec::new();
-        for (name, ch) in channel_map {
-            self.channel_handles.register_channel(name, Arc::clone(ch));
-            names.push(name.clone());
-        }
-        names
     }
 
     /// Attribution fields for opening a turn span at external call sites
@@ -3744,13 +3780,14 @@ impl Agent {
 
         // Wire per-tool channel-map handles into the agent so callers (e.g.
         // the ACP server) can register back-channels after construction.
-        agent.channel_handles = AgentChannelHandles {
-            ask_user: ask_user_handle,
-            channel_room: channel_room_handle,
-            reaction: reaction_handle,
-            poll: poll_handle,
-            escalate: escalate_handle,
-        };
+        agent.channel_handles = AgentChannelHandles::new(
+            agent_alias,
+            ask_user_handle,
+            channel_room_handle,
+            reaction_handle,
+            poll_handle,
+            escalate_handle,
+        );
 
         Ok(agent)
     }
@@ -11853,12 +11890,14 @@ mod tests {
             );
             let tools: Vec<Box<dyn Tool>> = vec![
                 Box::new(crate::tools::ArcToolRef(Arc::clone(&history))),
-                Box::new(zeroclaw_tools::sessions::SessionsListTool::new(Arc::clone(
-                    &sessions,
-                ))),
+                Box::new(zeroclaw_tools::sessions::SessionsListTool::new(
+                    Arc::clone(&sessions),
+                    zeroclaw_tools::sessions::SessionAccess::All,
+                )),
                 Box::new(zeroclaw_tools::sessions::SessionsSendTool::new(
                     Arc::clone(&sessions),
                     Arc::clone(&send_security),
+                    zeroclaw_tools::sessions::SessionAccess::All,
                 )),
                 Box::new(zeroclaw_tools::sessions::SessionsCurrentTool::new(
                     Arc::clone(&sessions),
