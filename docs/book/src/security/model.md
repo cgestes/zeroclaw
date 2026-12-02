@@ -53,7 +53,7 @@ When a sandbox backend is available, tool invocations run inside it. `sandbox_ba
 | macOS | Bubblewrap (only when compiled with `sandbox-bubblewrap`) → Seatbelt (`sandbox-exec`) |
 | Windows | No OS-level backend |
 
-Docker comes after the platform list and only when the runtime kind is neither `native` nor `docker`, so the native runtime never falls back to it. When no backend is available, the native runtime uses application-layer security only (`none`), while the Docker runtime keeps its container boundary (`docker-runtime`).
+Docker comes after the platform list and only when the runtime kind is neither `native` nor `docker`, so the native runtime never falls back to it. When no backend is available, `auto` on the native runtime uses application-layer security only (`none`), while the Docker runtime keeps its container boundary (`docker-runtime`). A backend named explicitly is required instead: if it can't be used, commands are blocked rather than run without it.
 
 The sandbox confines filesystem access to the workspace and removes access to the parent process's secrets. Network handling varies by backend; see [Sandboxing](./sandboxing.md#network).
 

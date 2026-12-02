@@ -16055,6 +16055,8 @@ pub struct RiskProfileConfig {
     /// Whether the sandbox is enabled for this profile. `None` inherits global.
     pub sandbox_enabled: Option<bool>,
     /// Sandbox backend identifier (e.g. `"firejail"`, `"landlock"`). `None` inherits.
+    /// A named backend is required: when it can't be used, commands are blocked
+    /// rather than run without it. `"auto"` accepts whatever is available.
     pub sandbox_backend: Option<String>,
     /// Extra arguments forwarded to firejail when sandbox_backend = "firejail".
     pub firejail_args: Vec<String>,

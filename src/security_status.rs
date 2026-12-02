@@ -119,6 +119,13 @@ pub fn build_report(config: &Config, agent_alias: &str) -> Result<SecurityStatus
             "active sandbox is application-layer only",
         ));
     }
+    if sandbox.active_backend == "blocked" {
+        warnings.push(crate::ta(
+            "cli-security-status-warning-sandbox-blocked",
+            &[("requested", sandbox.requested_backend)],
+            "requested sandbox backend is not available; commands are blocked",
+        ));
+    }
     if sandbox.fallback {
         warnings.push(crate::ta(
             "cli-security-status-warning-sandbox-fallback",
@@ -788,6 +795,45 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("application-layer")),
             "runtime-owned containment must not be erased: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn native_runtime_with_unavailable_explicit_backend_reports_blocked_commands() {
+        #[cfg(target_os = "macos")]
+        let unavailable_backend = "landlock";
+        #[cfg(not(target_os = "macos"))]
+        let unavailable_backend = "sandbox-exec";
+
+        let profile = RiskProfileConfig {
+            sandbox_enabled: Some(true),
+            sandbox_backend: Some(unavailable_backend.to_string()),
+            ..RiskProfileConfig::default()
+        };
+        let config = config_with_agent("ops", "ops-risk", profile);
+
+        let report = build_report(&config, "ops").expect("agent report");
+
+        assert_eq!(report.sandbox.requested_backend, unavailable_backend);
+        assert_eq!(report.sandbox.active_backend, "blocked");
+        assert!(!report.sandbox.fallback);
+        assert!(
+            report.warnings.iter().any(|warning| warning
+                == &format!(
+                    "requested sandbox backend `{unavailable_backend}` is not available; \
+                     commands are blocked"
+                )),
+            "blocked commands must be reported: {:?}",
+            report.warnings
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("application-layer only")
+                    || warning.contains("fell back")),
+            "nothing runs unsandboxed, so nothing may say it does: {:?}",
             report.warnings
         );
     }

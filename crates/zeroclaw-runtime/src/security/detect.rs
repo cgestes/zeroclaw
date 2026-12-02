@@ -62,6 +62,20 @@ pub fn sandbox_posture(
     let (active_backend, _) =
         configured_backend_selection(&sandbox.backend, runtime_kind, workspace_dir, extra_roots);
 
+    // A backend named explicitly that can't be used leaves no sandbox to run
+    // commands in, and `create_sandbox` refuses them rather than running them
+    // unsandboxed: report that, not an application-layer fallback.
+    if active_backend == SelectedSandboxBackend::None
+        && !matches!(sandbox.backend, SandboxBackend::Auto)
+    {
+        return SandboxPosture {
+            requested_backend,
+            active_backend: BLOCKED_BACKEND,
+            active_description: blocked_description(selected_backend_label(&sandbox.backend)),
+            fallback: false,
+        };
+    }
+
     sandbox_posture_result(
         requested_backend,
         active_backend.name(),
@@ -452,12 +466,75 @@ pub fn create_sandbox(
             ) {
                 return built;
             }
-            log_requested_backend_unavailable(
-                selected_backend_label(requested),
-                unavailable_reason,
-            );
-            Arc::new(super::traits::NoopSandbox)
+            let label = selected_backend_label(requested);
+            log_requested_backend_blocked(label, unavailable_reason.as_deref());
+            Arc::new(UnavailableSandbox::new(
+                sandbox_backend_name(requested),
+                label,
+                unavailable_reason.as_deref(),
+            ))
         }
+    }
+}
+
+/// What `sandbox_posture` reports as active when a backend named explicitly
+/// can't be used and its commands are refused.
+const BLOCKED_BACKEND: &str = "blocked";
+
+fn blocked_description(label: &str) -> String {
+    crate::i18n::get_required_cli_string_with_args(
+        "cli-security-status-sandbox-description-blocked",
+        &[("requested", label)],
+    )
+}
+
+/// A backend named in `sandbox_backend` that could not be used: not compiled
+/// in, not supported on this platform or runtime, or failing its probe or
+/// construction. Running the command anyway would drop the isolation the
+/// profile asked for, so every command is refused with the reason instead.
+/// `sandbox_backend = "auto"` is how a profile accepts application-layer
+/// security when no backend is available.
+///
+/// Initialization reports success: the agent keeps its tools that start no
+/// command, and only the commands are refused.
+struct UnavailableSandbox {
+    name: &'static str,
+    message: String,
+    description: String,
+}
+
+impl UnavailableSandbox {
+    fn new(name: &'static str, label: &'static str, reason: Option<&str>) -> Self {
+        let reason = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+        Self {
+            name,
+            message: format!(
+                "{label} sandbox requested but not available{reason}; commands are blocked. \
+                 Set sandbox_backend = \"auto\" to run them with application-layer security only"
+            ),
+            description: blocked_description(label),
+        }
+    }
+}
+
+impl Sandbox for UnavailableSandbox {
+    fn wrap_command(&self, _cmd: &mut std::process::Command) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            self.message.clone(),
+        ))
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        &self.description
     }
 }
 
@@ -680,20 +757,16 @@ fn selected_backend_label(backend: &SandboxBackend) -> &'static str {
     }
 }
 
-fn log_requested_backend_unavailable(label: &'static str, reason: Option<String>) {
-    let detail = match reason {
-        Some(reason) => format!(
-            "{label} requested but not available ({reason}), falling back to application-layer"
-        ),
-        None => {
-            format!("{label} requested but not available, falling back to application-layer")
-        }
-    };
+fn log_requested_backend_blocked(label: &'static str, reason: Option<&str>) {
+    let reason = reason.map(|r| format!(" ({r})")).unwrap_or_default();
     ::zeroclaw_log::record!(
-        WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-        &detail
+        ERROR,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+        &format!(
+            "{label} requested but not available{reason}; commands are blocked, not run \
+             unsandboxed. sandbox_backend = \"auto\" falls back to application-layer security"
+        )
     );
 }
 
@@ -1146,8 +1219,95 @@ mod tests {
             None,
             &SandboxExtraRoots::default(),
         );
-        // If Docker is available, it will be selected; if not, NoopSandbox fallback.
-        assert!(sandbox.is_available());
+        // Docker runs the commands when it is available, and they are refused
+        // when it is not: either way the requested backend is the one in charge.
+        assert_eq!(sandbox.name(), "docker");
+    }
+
+    /// A backend this platform can never provide, named explicitly: its
+    /// config value, its name and its label.
+    fn unavailable_backend() -> (SandboxBackend, &'static str, &'static str) {
+        #[cfg(target_os = "macos")]
+        {
+            (SandboxBackend::Landlock, "landlock", "Landlock")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (SandboxBackend::SandboxExec, "sandbox-exec", "sandbox-exec")
+        }
+    }
+
+    #[test]
+    fn explicit_backend_that_cannot_start_blocks_commands_instead_of_running_them_unsandboxed() {
+        let (backend, name, label) = unavailable_backend();
+        let sandbox_cfg = SandboxConfig {
+            enabled: Some(true),
+            backend,
+            ..SandboxConfig::default()
+        };
+        let sandbox = create_sandbox(
+            &sandbox_cfg,
+            RuntimeKind::Native,
+            None,
+            &SandboxExtraRoots::default(),
+        );
+
+        assert_eq!(sandbox.name(), name);
+        assert!(!sandbox.is_available());
+        // The agent keeps its tools that start no command.
+        assert!(sandbox.check_initialization().is_ok());
+        for _ in 0..2 {
+            let mut command = std::process::Command::new("/bin/echo");
+            command.arg("must not run");
+            let error = sandbox.wrap_command(&mut command).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!("{label} sandbox requested but not available")),
+                "{message}"
+            );
+            assert!(message.contains("commands are blocked"), "{message}");
+            assert!(message.contains("sandbox_backend = \"auto\""), "{message}");
+            assert_eq!(command.get_program(), "/bin/echo");
+        }
+        let mut shell = std::process::Command::new("/bin/sh");
+        assert!(
+            sandbox
+                .wrap_shell_command(&mut shell, Some(std::ffi::OsStr::new("sh")))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_backend_that_cannot_start_reports_blocked_not_a_fallback() {
+        let (backend, name, label) = unavailable_backend();
+        let sandbox_cfg = SandboxConfig {
+            enabled: Some(true),
+            backend,
+            ..SandboxConfig::default()
+        };
+        let posture = sandbox_posture(
+            &sandbox_cfg,
+            RuntimeKind::Native,
+            None,
+            &SandboxExtraRoots::default(),
+        );
+
+        assert_eq!(posture.requested_backend, name);
+        assert_eq!(posture.active_backend, "blocked");
+        assert!(!posture.fallback);
+        assert_eq!(
+            posture.active_description,
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-security-status-sandbox-description-blocked",
+                &[("requested", label)],
+            )
+        );
+        assert!(
+            posture.active_description.contains("commands are blocked"),
+            "{}",
+            posture.active_description
+        );
     }
 
     #[test]

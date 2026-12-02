@@ -40,9 +40,9 @@ After the platform list, `auto` tries Docker only when the runtime kind is neith
 
 When nothing on the list is available, selection ends at `none` on the native runtime: no OS-level sandbox wraps tool calls, and only the application-layer security described above applies. On the Docker runtime it ends at `docker-runtime` instead, keeping the container boundary with no second sandbox wrapper.
 
-Naming a backend explicitly does not walk this list. If the requested backend is not compiled in, does not work on the platform, is not compatible with the runtime kind, or fails its availability probe, selection goes straight to `none` (native) or `docker-runtime` (Docker runtime), not to the next backend.
+Naming a backend explicitly does not walk this list, and it makes that backend required. If the requested backend is not compiled in, does not work on the platform, is not compatible with the runtime kind, or fails its availability probe or construction, the agent's commands (shell, git, coding CLIs) are blocked: each one fails with the reason, and nothing runs without the sandbox the profile asked for. The agent's other tools keep working. `zeroclaw security status` reports the backend as `active blocked`, and the daemon logs an error. On the Docker runtime, the runtime container stays the boundary instead (`docker-runtime`). To accept application-layer security when no backend is available, use `auto`.
 
-To force a specific backend, set `sandbox_backend` to a backend name: `landlock`, `firejail`, `bubblewrap`, `docker`, `sandbox-exec`, or `none`.
+To require a specific backend, set `sandbox_backend` to a backend name: `landlock`, `firejail`, `bubblewrap`, `docker` or `sandbox-exec`. `none` turns the OS sandbox off.
 
 ## What the sandbox confines
 
@@ -196,7 +196,8 @@ No sandboxing. Tools run with the full privileges of the ZeroClaw service user. 
 
 ## Troubleshooting
 
-- **No sandbox is active**: check `zeroclaw service status` and the journal. Selection logs the backend it settled on ("Landlock sandbox enabled (Linux kernel 5.13+)", "No sandbox backend available, using application-layer security"), and a backend requested explicitly that isn't available warns with its name ("Firejail requested but not available, falling back to application-layer"). The log names the outcome, not every backend it tried.
+- **No sandbox is active**: check `zeroclaw service status` and the journal. Selection logs the backend it settled on ("Landlock sandbox enabled (Linux kernel 5.13+)", "No sandbox backend available, using application-layer security"). The log names the outcome, not every backend it tried.
+- **Commands fail with "sandbox requested but not available; commands are blocked"**: the backend named in `sandbox_backend` can't be used here, and the daemon logged an error with the reason. Install or enable the backend (for Landlock: a build with `sandbox-landlock` and `landlock` in `/sys/kernel/security/lsm`), or set `sandbox_backend = "auto"` to run commands with whatever is available, application-layer security included.
 - **Tools working on dev, failing in service**: the service user often differs from the CLI user. Verify both have whatever sandbox-adjacent permissions are needed (Landlock: nothing; Bubblewrap: userns enabled; Docker: service user in `docker` group).
 - **Slow tool invocations** on the Docker runtime: first invocation pulls the image, subsequent are fast. Pre-pull with `docker pull <image>`.
 
