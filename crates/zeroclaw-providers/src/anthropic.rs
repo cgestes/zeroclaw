@@ -509,8 +509,9 @@ enum ToolResultContent {
     Blocks(Vec<ToolResultBlock>),
 }
 
-/// A block nested inside a `tool_result`. Anthropic also accepts `document` and
-/// `search_result` here, but this adapter can only build `text` and `image`.
+/// A block nested inside a `tool_result`. Anthropic also accepts
+/// `search_result` here, but this adapter builds only `text`, `image` and
+/// `document` (a PDF).
 /// Keeping this separate from [`NativeContentOut`] makes a `tool_use` or a
 /// nested `tool_result` — both of which the API rejects — unrepresentable.
 #[derive(Debug, Serialize)]
@@ -520,6 +521,9 @@ enum ToolResultBlock {
     Text { text: String },
     #[serde(rename = "image")]
     Image { source: ImageSource },
+    /// A PDF, in the same base64 source shape as an image.
+    #[serde(rename = "document")]
+    Document { source: ImageSource },
 }
 
 /// The tool-result envelope this crate's runtime writes for a native tool call:
@@ -1200,24 +1204,49 @@ impl AnthropicModelProvider {
             .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
             .map(|marker| marker.target.clone())
             .collect();
-        if refs.is_empty() {
+        // PDFs arrive as data URIs from `pdf_input::attach_pdf_documents`;
+        // one still a path (a request built without that step) is omitted.
+        let pdfs: Vec<&str> = attachments
+            .iter()
+            .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Pdf)
+            .map(|marker| marker.target.as_str())
+            .collect();
+        if refs.is_empty() && pdfs.is_empty() {
             // Declared with zero image attachments: the body is verbatim,
             // data URIs included. Nothing was declared, so nothing is
             // validated, omitted, or swept.
             return ToolResultContent::Text(content.to_string());
         }
+        let documents: Vec<ImageSource> = pdfs
+            .iter()
+            .filter_map(|target| crate::pdf_input::pdf_data_uri_payload(target))
+            .map(|payload| ImageSource {
+                source_type: "base64".to_string(),
+                media_type: "application/pdf".to_string(),
+                data: payload.to_string(),
+            })
+            .collect();
+        let pdfs_omitted = pdfs.len() - documents.len();
 
         let (sources, omitted) = Self::deliverable_image_sources(&refs);
         // Rejected references drop out of the block list; the count only
         // covers attachments that were declared and still could not be sent.
         // The body itself stays verbatim: only the omission note is appended.
-        let text = Self::text_with_note(content, omitted);
+        let mut text = Self::text_with_note(content, omitted);
+        if pdfs_omitted > 0 {
+            let note = format!("[{pdfs_omitted} PDF document(s) omitted]");
+            text = if text.is_empty() {
+                note
+            } else {
+                format!("{text}\n\n{note}")
+            };
+        }
 
-        if sources.is_empty() {
+        if sources.is_empty() && documents.is_empty() {
             return ToolResultContent::Text(text);
         }
 
-        let mut blocks = Vec::with_capacity(sources.len() + 1);
+        let mut blocks = Vec::with_capacity(sources.len() + documents.len() + 1);
         if !text.is_empty() {
             blocks.push(ToolResultBlock::Text { text });
         }
@@ -1225,6 +1254,11 @@ impl AnthropicModelProvider {
             sources
                 .into_iter()
                 .map(|source| ToolResultBlock::Image { source }),
+        );
+        blocks.extend(
+            documents
+                .into_iter()
+                .map(|source| ToolResultBlock::Document { source }),
         );
         ToolResultContent::Blocks(blocks)
     }
@@ -2066,16 +2100,20 @@ impl AnthropicModelProvider {
             .into_iter()
             .filter(|block| match block {
                 ToolResultBlock::Text { text } => !text.trim().is_empty(),
-                ToolResultBlock::Image { .. } => true,
+                ToolResultBlock::Image { .. } | ToolResultBlock::Document { .. } => true,
             })
             .collect()
     }
 
-    /// Whether any block is an `image`.
+    /// Whether any block is an `image` or a `document`, neither of which has
+    /// a string form.
     fn carries_image(blocks: &[ToolResultBlock]) -> bool {
-        blocks
-            .iter()
-            .any(|block| matches!(block, ToolResultBlock::Image { .. }))
+        blocks.iter().any(|block| {
+            matches!(
+                block,
+                ToolResultBlock::Image { .. } | ToolResultBlock::Document { .. }
+            )
+        })
     }
 
     /// The text of every `text` block, in order. Only used where neither side
@@ -2085,7 +2123,7 @@ impl AnthropicModelProvider {
             .into_iter()
             .filter_map(|block| match block {
                 ToolResultBlock::Text { text } => Some(text),
-                ToolResultBlock::Image { .. } => None,
+                ToolResultBlock::Image { .. } | ToolResultBlock::Document { .. } => None,
             })
             .collect()
     }
@@ -3085,6 +3123,12 @@ impl AnthropicModelProvider {
 impl ModelProvider for AnthropicModelProvider {
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
         self.single_tool_rounds_supported
+    }
+
+    /// Anthropic's own API reads PDF document blocks; an endpoint that only
+    /// speaks its wire format may not.
+    fn supports_pdf_input(&self, _model: &str) -> bool {
+        self.base_url.trim_end_matches('/') == BASE_URL
     }
 
     fn supports_exact_request_replay(
@@ -7187,6 +7231,127 @@ data: {\"type\":\"message_stop\"}\n\n";
             !wire.contains("image(s) omitted"),
             "nothing was omitted, so no note belongs here: {wire}"
         );
+    }
+
+    /// A tool result's attachments as `{"kind", "target"}` pairs, after a
+    /// `file_read` call.
+    fn history_with_file_read_attachments(
+        body: &str,
+        attachments: &[(&str, &str)],
+    ) -> Vec<ChatMessage> {
+        let attachments: Vec<serde_json::Value> = attachments
+            .iter()
+            .map(|(kind, target)| serde_json::json!({"kind": kind, "target": target}))
+            .collect();
+        vec![
+            ChatMessage::user("what time is the train?"),
+            ChatMessage::assistant(
+                serde_json::json!({
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "toolu_read", "name": "file_read", "arguments": "{}"}
+                    ]
+                })
+                .to_string(),
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "toolu_read",
+                    "content": body,
+                    "attachments": attachments,
+                })
+                .to_string(),
+            ),
+        ]
+    }
+
+    /// A PDF that `pdf_input` turned into a data URI is a `document` block,
+    /// after the text, in the same base64 source shape as an image.
+    #[test]
+    fn tool_result_pdf_delivered_as_document_block() {
+        let target = "data:application/pdf;base64,JVBERi0xLjQK";
+        let messages =
+            history_with_file_read_attachments("File: /ws/ticket.pdf", &[("pdf", target)]);
+
+        let (_, native_msgs) =
+            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+        let tool_result = first_tool_result_on_the_wire(&native_msgs);
+        let blocks = tool_result["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected a block list: {tool_result}"));
+
+        assert_eq!(blocks.len(), 2, "expected text + document: {tool_result}");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "File: /ws/ticket.pdf");
+        assert_eq!(blocks[1]["type"], "document");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "application/pdf");
+        assert_eq!(blocks[1]["source"]["data"], "JVBERi0xLjQK");
+    }
+
+    /// A PDF still named by its path never had its bytes loaded: it is
+    /// omitted with a note, never read here and never sent as text.
+    #[test]
+    fn tool_result_pdf_path_is_omitted_with_a_note() {
+        let messages = history_with_file_read_attachments(
+            "File: /ws/ticket.pdf",
+            &[("pdf", "/ws/ticket.pdf")],
+        );
+
+        let (_, native_msgs) =
+            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+        let tool_result = first_tool_result_on_the_wire(&native_msgs);
+
+        assert_eq!(
+            tool_result["content"],
+            "File: /ws/ticket.pdf\n\n[1 PDF document(s) omitted]"
+        );
+    }
+
+    /// An image and a PDF from one result: text, then the image, then the
+    /// document.
+    #[test]
+    fn tool_result_with_an_image_and_a_pdf() {
+        let image = format!("data:image/png;base64,{CANONICAL_PNG_B64}");
+        let messages = history_with_file_read_attachments(
+            "both",
+            &[
+                ("pdf", "data:application/pdf;base64,JVBERi0xLjQK"),
+                ("image", image.as_str()),
+            ],
+        );
+
+        let (_, native_msgs) =
+            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+        let tool_result = first_tool_result_on_the_wire(&native_msgs);
+        let types: Vec<&str> = tool_result["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected a block list: {tool_result}"))
+            .iter()
+            .map(|block| block["type"].as_str().unwrap_or_default())
+            .collect();
+
+        assert_eq!(types, ["text", "image", "document"]);
+    }
+
+    #[test]
+    fn only_anthropics_own_api_reads_pdfs() {
+        let official = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .build();
+        assert!(official.supports_pdf_input("claude-opus-5-5"));
+
+        let trailing_slash = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url("https://api.anthropic.com/")
+            .build();
+        assert!(trailing_slash.supports_pdf_input("claude-opus-5-5"));
+
+        let compatible = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url("https://llm.example.com/anthropic")
+            .build();
+        assert!(!compatible.supports_pdf_input("claude-opus-5-5"));
     }
 
     /// One deliverable PNG, one media type outside the allowlist, one

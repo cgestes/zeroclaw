@@ -90,6 +90,10 @@ impl ModelProvider for ModelPinnedProvider {
         self.inner.supports_single_tool_rounds(&self.pinned_model)
     }
 
+    fn supports_pdf_input(&self, _model: &str) -> bool {
+        self.inner.supports_pdf_input(&self.pinned_model)
+    }
+
     fn capabilities(&self) -> super::traits::ProviderCapabilities {
         self.inner.capabilities()
     }

@@ -15,6 +15,8 @@ pub(crate) mod max_iter;
 pub(crate) mod media_degrade;
 pub(crate) mod outcome;
 pub(crate) mod parse_response;
+#[cfg(test)]
+mod pdf_input_tests;
 pub(crate) mod post_exec;
 pub(crate) mod progress;
 pub(crate) mod protocol_detect;
@@ -2321,7 +2323,13 @@ async fn run_tool_call_loop_impl<'a>(
             .iter()
             .map(|&row| collapsed.source_rows[row])
             .collect();
-        let mut provider_request_messages = prepared_messages.messages;
+        // PDFs a tool read this turn travel as document parts to a model that
+        // reads them; the result says so to one that cannot.
+        let mut provider_request_messages = zeroclaw_providers::pdf_input::attach_pdf_documents(
+            prepared_messages.messages,
+            active_model_provider.supports_pdf_input(active_dispatch_model),
+        )
+        .await;
         let newest_user_image_ids = prepared_messages.newest_user_image_ids;
         let pre_hook_messages = provider_request_messages.clone();
         let mut hook_selected_model = None;

@@ -31,6 +31,7 @@ pub mod openai_codex;
 pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
+pub mod pdf_input;
 pub mod pricing;
 pub mod reliable;
 pub mod router;

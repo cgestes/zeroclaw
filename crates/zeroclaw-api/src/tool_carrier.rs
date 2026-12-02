@@ -190,6 +190,7 @@ pub fn marker_line(marker: &RenderedMarker) -> String {
         MarkerKind::Audio => "AUDIO",
         MarkerKind::Video => "VIDEO",
         MarkerKind::Document => "DOCUMENT",
+        MarkerKind::Pdf => "PDF",
     };
     format!("[{kind}:{}]", marker.target)
 }
@@ -207,6 +208,7 @@ pub fn parse_marker_line(line: &str) -> Option<RenderedMarker> {
         "AUDIO" => MarkerKind::Audio,
         "VIDEO" => MarkerKind::Video,
         "DOCUMENT" => MarkerKind::Document,
+        "PDF" => MarkerKind::Pdf,
         _ => return None,
     };
     Some(RenderedMarker {
