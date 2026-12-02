@@ -47,12 +47,12 @@ fn channel_refs(config: &Config, agent_alias: &str) -> Vec<OptionEntry> {
         .into_iter()
         .filter(|info| {
             agent_channels.as_ref().is_none_or(|set| {
-                let dotted = format!("{}.{}", info.channel_type, info.alias);
+                let dotted = info.channel_ref();
                 set.contains(&dotted) || set.contains(&info.channel_type)
             })
         })
         .map(|info| {
-            let dotted = format!("{}.{}", info.channel_type, info.alias);
+            let dotted = info.channel_ref();
             let entry = OptionEntry::new(dotted);
             if info.enabled {
                 entry
