@@ -91,24 +91,16 @@ pub(crate) fn seed_channel_handles_with_factory(
     poll_handle: &Option<tools::PerToolChannelHandle>,
     escalate_handle: &Option<tools::PerToolChannelHandle>,
 ) -> usize {
-    let map = factory(config, agent_alias);
-    if map.is_empty() {
-        return 0;
-    }
-
-    let handles = [
-        ask_user_handle.as_ref(),
-        channel_room_handle.as_ref(),
-        Some(reaction_handle),
-        poll_handle.as_ref(),
-        escalate_handle.as_ref(),
-    ];
-    for (name, channel) in &map {
-        for handle in handles.iter().flatten() {
-            handle.write().insert(name.clone(), Arc::clone(channel));
-        }
-    }
-    map.len()
+    crate::agent::agent::AgentChannelHandles::new(
+        agent_alias,
+        ask_user_handle.clone(),
+        channel_room_handle.clone(),
+        reaction_handle.clone(),
+        poll_handle.clone(),
+        escalate_handle.clone(),
+    )
+    .fill(config, &factory(config, agent_alias))
+    .len()
 }
 
 pub(crate) struct ConfiguredChannelMaps {
@@ -164,20 +156,9 @@ pub(crate) fn configured_channel_maps(
 
 pub(crate) fn refresh_channel_handles(
     configured: &ConfiguredChannelMaps,
-    ask_user_handle: &Option<tools::PerToolChannelHandle>,
-    channel_room_handle: &Option<tools::PerToolChannelHandle>,
-    reaction_handle: &tools::PerToolChannelHandle,
-    poll_handle: &Option<tools::PerToolChannelHandle>,
-    escalate_handle: &Option<tools::PerToolChannelHandle>,
+    handles: &crate::agent::agent::AgentChannelHandles,
 ) -> usize {
-    let handles = [
-        ask_user_handle.as_ref(),
-        channel_room_handle.as_ref(),
-        Some(reaction_handle),
-        poll_handle.as_ref(),
-        escalate_handle.as_ref(),
-    ];
-    for handle in handles.iter().flatten() {
+    for handle in handles.populated_handles().into_iter().flatten() {
         let mut map = handle.write();
         for name in configured.old.keys() {
             map.remove(name);
@@ -4743,8 +4724,13 @@ mod tests {
         let poll_handle = Arc::new(RwLock::new(HashMap::new()));
         let escalate_handle = Arc::new(RwLock::new(HashMap::new()));
 
+        // The factory serves the agent; the handles keep to that agent too.
+        let mut config = zeroclaw_config::schema::Config::default();
+        config
+            .agents
+            .insert("test-agent".into(), Default::default());
         let count = seed_channel_handles(
-            &zeroclaw_config::schema::Config::default(),
+            &config,
             "test-agent",
             &Some(Arc::clone(&ask_user_handle)),
             &Some(Arc::clone(&channel_room_handle)),

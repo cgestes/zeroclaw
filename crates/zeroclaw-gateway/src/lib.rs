@@ -1723,15 +1723,17 @@ pub async fn run_gateway_with_plugin_webhooks(
                         list_deferred_mcp_specs: true,
                     })
                     .await;
-                    let reaction_handle_gw_opt = Some(assembled.reaction_handle.clone());
                     let channel_names =
                         zeroclaw_channels::orchestrator::register_channels_for_tools(
                             &config,
-                            &assembled.ask_user_handle,
-                            &assembled.channel_room_handle,
-                            &reaction_handle_gw_opt,
-                            &assembled.poll_handle,
-                            &assembled.escalate_handle,
+                            &zeroclaw_runtime::agent::agent::AgentChannelHandles::new(
+                                agent_alias.as_str(),
+                                assembled.ask_user_handle.clone(),
+                                assembled.channel_room_handle.clone(),
+                                assembled.reaction_handle.clone(),
+                                assembled.poll_handle.clone(),
+                                assembled.escalate_handle.clone(),
+                            ),
                         );
                     if !channel_names.is_empty() {
                         ::zeroclaw_log::record!(

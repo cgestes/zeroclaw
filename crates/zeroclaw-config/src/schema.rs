@@ -5360,6 +5360,82 @@ impl Config {
             .map(|(alias, _)| alias.as_str())
     }
 
+    /// Whether agents are kept to their own channels and sessions: when more
+    /// than one is enabled and channels are bound to them. A lone agent, or
+    /// agents binding no channel at all, have no one to be kept from.
+    #[must_use]
+    pub fn isolates_agents(&self) -> bool {
+        self.agents.values().filter(|agent| agent.enabled).count() > 1
+            && self.agents.values().any(|agent| !agent.channels.is_empty())
+    }
+
+    /// The channels of `available` (keyed `<type>.<alias>`) that
+    /// `agent_alias` may use: those its bindings cover, plus a bare type key
+    /// (`telegram`) for its only channel of that type. Empty for an unknown or
+    /// disabled agent; every channel when no agent binds any.
+    #[must_use]
+    pub fn agent_channel_map<T: Clone>(
+        &self,
+        agent_alias: &str,
+        available: &HashMap<String, T>,
+    ) -> HashMap<String, T> {
+        let Some(agent) = self.agents.get(agent_alias).filter(|agent| agent.enabled) else {
+            return HashMap::new();
+        };
+        if self.agents.values().all(|agent| agent.channels.is_empty()) {
+            return available.clone();
+        }
+        let mut selected: HashMap<String, T> = available
+            .iter()
+            .filter(|(key, _)| agent.binds(key))
+            .map(|(key, channel)| (key.clone(), channel.clone()))
+            .collect();
+        let mut singleton_by_type: HashMap<String, Option<T>> = HashMap::new();
+        for (key, channel) in &selected {
+            let Some((channel_type, _)) = key.split_once('.') else {
+                continue;
+            };
+            singleton_by_type
+                .entry(channel_type.to_string())
+                .and_modify(|singleton| *singleton = None)
+                .or_insert_with(|| Some(channel.clone()));
+        }
+        for (channel_type, channel) in singleton_by_type {
+            if let Some(channel) = channel {
+                selected.entry(channel_type).or_insert(channel);
+            }
+        }
+        selected
+    }
+
+    /// The channel `agent_alias` sends through when asked for `channel`: one
+    /// its bindings cover ([`channel_binding_covers`]), or, for a bare type
+    /// (`telegram`), its only bound channel of that type. `None` when
+    /// `channel` is another agent's or no one's, or the agent is unknown or
+    /// disabled: an agent never sends through a channel bound to another.
+    /// When agents aren't isolated ([`Self::isolates_agents`]), `channel`
+    /// comes back as given.
+    #[must_use]
+    pub fn agent_send_channel(&self, agent_alias: &str, channel: &str) -> Option<String> {
+        let channel = channel.trim();
+        if !self.isolates_agents() {
+            return Some(channel.to_owned());
+        }
+        let agent = self.agents.get(agent_alias).filter(|agent| agent.enabled)?;
+        if channel.contains('.') {
+            return agent.binds(channel).then(|| channel.to_owned());
+        }
+        let mut of_type = agent.channels.iter().map(|c| c.as_str()).filter(|binding| {
+            binding
+                .split_once('.')
+                .is_some_and(|(channel_type, _)| channel_type == channel)
+        });
+        match (of_type.next(), of_type.next()) {
+            (Some(only), None) => Some(only.to_owned()),
+            _ => None,
+        }
+    }
+
     /// Workspace dir a channel's inbound-media handler writes into. Resolves
     /// the channel's owning agent and returns `<install>/agents/<alias>/workspace/`;
     /// falls back to `data_dir` for orphan channels (no owning agent enabled).
@@ -57497,5 +57573,112 @@ model_provider = \"ollama.default\"
         duplicate_route
             .validate()
             .expect("legacy duplicate route hints remain valid");
+    }
+}
+
+/// Whether the channel binding `binding` covers the channel `key`
+/// (`<type>.<alias>`): it names that channel, or it is the bare type
+/// (`telegram`), which covers every channel of the type.
+#[must_use]
+pub fn channel_binding_covers(binding: &str, key: &str) -> bool {
+    key == binding
+        || (!binding.contains('.')
+            && key
+                .strip_prefix(binding)
+                .is_some_and(|rest| rest.starts_with('.')))
+}
+
+impl AliasedAgentConfig {
+    /// Whether this agent's `channels` cover the channel `key`.
+    #[must_use]
+    pub fn binds(&self, key: &str) -> bool {
+        self.channels
+            .iter()
+            .any(|binding| channel_binding_covers(binding.as_str(), key))
+    }
+}
+
+#[cfg(test)]
+mod agent_send_channel_tests {
+    use super::*;
+
+    /// Two agents in one daemon: `family` owns one Telegram bot, `personal`
+    /// another bot and a Slack workspace.
+    fn two_agents() -> Config {
+        let mut config = Config::default();
+        for (agent, channels) in [
+            ("family", vec!["telegram.osom_bot_1"]),
+            ("personal", vec!["telegram.telegram", "slack.main"]),
+        ] {
+            config.agents.insert(
+                agent.into(),
+                AliasedAgentConfig {
+                    channels: channels.into_iter().map(Into::into).collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        config
+    }
+
+    #[test]
+    fn an_agent_sends_only_through_its_own_channels() {
+        let config = two_agents();
+        let send = |agent, channel| config.agent_send_channel(agent, channel);
+        assert_eq!(
+            send("family", " telegram.osom_bot_1 ").as_deref(),
+            Some("telegram.osom_bot_1")
+        );
+        assert_eq!(
+            send("family", "telegram").as_deref(),
+            Some("telegram.osom_bot_1"),
+            "its only bot of the type"
+        );
+        assert_eq!(
+            send("family", "telegram.telegram"),
+            None,
+            "another agent's bot"
+        );
+        assert_eq!(send("family", "slack.main"), None);
+        assert_eq!(send("family", "slack"), None);
+        assert_eq!(send("personal", "telegram.osom_bot_1"), None);
+        assert_eq!(
+            send("nobody", "telegram.osom_bot_1"),
+            None,
+            "an unknown agent sends through nothing"
+        );
+    }
+
+    #[test]
+    fn a_disabled_agent_sends_through_nothing() {
+        let mut config = two_agents();
+        let mut third = config.agents["personal"].clone();
+        third.channels = vec!["slack.other".into()];
+        config.agents.insert("third".into(), third);
+        config.agents.get_mut("family").unwrap().enabled = false;
+        assert_eq!(
+            config.agent_send_channel("family", "telegram.osom_bot_1"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_bare_binding_covers_its_type_and_a_lone_agent_is_not_isolated() {
+        let mut config = two_agents();
+        config.agents.get_mut("family").unwrap().channels = vec!["telegram".into()];
+        assert_eq!(
+            config
+                .agent_send_channel("family", "telegram.any")
+                .as_deref(),
+            Some("telegram.any")
+        );
+        assert!(!channel_binding_covers("telegram", "telegramx.any"));
+        config.agents.remove("personal");
+        assert!(!config.isolates_agents());
+        assert_eq!(
+            config.agent_send_channel("family", "slack.main").as_deref(),
+            Some("slack.main"),
+            "with one agent there is no one else's channel"
+        );
     }
 }

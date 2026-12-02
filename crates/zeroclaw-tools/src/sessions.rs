@@ -209,6 +209,35 @@ impl SessionOwnershipScope {
         }
     }
 
+    /// Whether `metadata` makes the session this agent's: recorded as its
+    /// own, or else held on a channel its bindings cover. A session with
+    /// neither is no agent's to read or write.
+    pub fn owns(&self, metadata: &zeroclaw_infra::session_backend::SessionMetadata) -> bool {
+        match (
+            metadata.agent_alias.as_deref(),
+            metadata.channel_id.as_deref(),
+        ) {
+            (Some(owner), _) => owner == self.agent_alias,
+            (None, Some(channel)) => self
+                .channel_ids
+                .iter()
+                .any(|binding| zeroclaw_config::schema::channel_binding_covers(binding, channel)),
+            (None, None) => false,
+        }
+    }
+
+    /// The existing session `session_id` names (or its `gw_` form), when it
+    /// is this agent's, looked up by key. `None` for another agent's session
+    /// as for a missing one, so a refusal doesn't tell that it exists.
+    fn own_session(&self, backend: &dyn SessionBackend, session_id: &str) -> Option<String> {
+        let requested = session_id.trim();
+        let gateway = (!requested.starts_with("gw_")).then(|| format!("gw_{requested}"));
+        let (key, metadata) = std::iter::once(requested.to_owned())
+            .chain(gateway)
+            .find_map(|key| Some((key.clone(), backend.get_session_metadata(&key)?)))?;
+        self.owns(&metadata).then_some(key)
+    }
+
     fn authorize(&self, backend: &dyn SessionBackend, session_id: &str) -> Result<String, String> {
         let Some(session_key) = resolve_existing_session_key(backend, session_id) else {
             return Ok(session_id.trim().to_string());
@@ -221,10 +250,11 @@ impl SessionOwnershipScope {
             ));
         };
 
+        if self.owns(&metadata) {
+            return Ok(session_key);
+        }
+
         if let Some(owner) = metadata.agent_alias.as_deref() {
-            if owner == self.agent_alias {
-                return Ok(session_key);
-            }
             return Err(format!(
                 "Session '{session_id}' is owned by agent '{owner}', not '{}'.",
                 self.agent_alias
@@ -232,9 +262,6 @@ impl SessionOwnershipScope {
         }
 
         if let Some(channel_id) = metadata.channel_id.as_deref() {
-            if self.channel_ids.contains(channel_id) {
-                return Ok(session_key);
-            }
             return Err(format!(
                 "Session '{session_id}' belongs to channel '{channel_id}', which is not owned by agent '{}'.",
                 self.agent_alias
@@ -248,29 +275,61 @@ impl SessionOwnershipScope {
     }
 }
 
+/// Which sessions a session tool reaches. Every constructor takes one, so a
+/// tool can't be built without saying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAccess {
+    /// Every session: a lone agent, or agents that aren't isolated
+    /// (`Config::isolates_agents`).
+    All,
+    /// Only the sessions this scope owns; another agent's read as missing.
+    Owned(SessionOwnershipScope),
+}
+
+impl SessionAccess {
+    fn permits(&self, metadata: &zeroclaw_infra::session_backend::SessionMetadata) -> bool {
+        match self {
+            Self::All => true,
+            Self::Owned(scope) => scope.owns(metadata),
+        }
+    }
+
+    /// The existing session `session_id` names, when this access reaches it.
+    fn resolve(&self, backend: &dyn SessionBackend, session_id: &str) -> Option<String> {
+        match self {
+            Self::All => resolve_existing_session_key(backend, session_id),
+            Self::Owned(scope) => scope.own_session(backend, session_id),
+        }
+    }
+}
+
 // ── SessionsListTool ────────────────────────────────────────────────
 
 /// Lists active sessions with their channel, last activity time, and message count.
 pub struct SessionsListTool {
     backend: Arc<dyn SessionBackend>,
     acp_sessions: Option<AcpSessionReadView>,
+    access: SessionAccess,
 }
 
 impl SessionsListTool {
-    pub fn new(backend: Arc<dyn SessionBackend>) -> Self {
+    pub fn new(backend: Arc<dyn SessionBackend>, access: SessionAccess) -> Self {
         Self {
             backend,
             acp_sessions: None,
+            access,
         }
     }
 
     pub fn with_acp_sessions(
         backend: Arc<dyn SessionBackend>,
         acp_sessions: AcpSessionReadView,
+        access: SessionAccess,
     ) -> Self {
         Self {
             backend,
             acp_sessions: Some(acp_sessions),
+            access,
         }
     }
 }
@@ -313,6 +372,7 @@ impl Tool for SessionsListTool {
             .backend
             .list_sessions_with_metadata()
             .into_iter()
+            .filter(|meta| self.access.permits(meta))
             .map(|meta| SessionListEntry {
                 channel: meta.key.split("__").next().unwrap_or(&meta.key).to_string(),
                 key: meta.key,
@@ -375,14 +435,20 @@ pub struct SessionsHistoryTool {
     backend: Arc<dyn SessionBackend>,
     security: Arc<SecurityPolicy>,
     acp_sessions: Option<AcpSessionReadView>,
+    access: SessionAccess,
 }
 
 impl SessionsHistoryTool {
-    pub fn new(backend: Arc<dyn SessionBackend>, security: Arc<SecurityPolicy>) -> Self {
+    pub fn new(
+        backend: Arc<dyn SessionBackend>,
+        security: Arc<SecurityPolicy>,
+        access: SessionAccess,
+    ) -> Self {
         Self {
             backend,
             security,
             acp_sessions: None,
+            access,
         }
     }
 
@@ -390,11 +456,13 @@ impl SessionsHistoryTool {
         backend: Arc<dyn SessionBackend>,
         security: Arc<SecurityPolicy>,
         acp_sessions: AcpSessionReadView,
+        access: SessionAccess,
     ) -> Self {
         Self {
             backend,
             security,
             acp_sessions: Some(acp_sessions),
+            access,
         }
     }
 }
@@ -482,14 +550,13 @@ impl Tool for SessionsHistoryTool {
             }
         }
 
-        let resolved_session_id = if require_existing_chat_session {
-            let Some(session_key) = resolve_existing_session_key(self.backend.as_ref(), session_id)
-            else {
-                return Ok(session_not_found(session_id));
-            };
-            session_key
-        } else {
-            session_id.to_string()
+        // Another agent's session reads as missing.
+        let resolved = match &self.access {
+            SessionAccess::All if !require_existing_chat_session => Some(session_id.to_string()),
+            access => access.resolve(self.backend.as_ref(), session_id),
+        };
+        let Some(resolved_session_id) = resolved else {
+            return Ok(session_not_found(session_id));
         };
         let messages = self.backend.load(&resolved_session_id);
 
@@ -576,14 +643,20 @@ pub struct SessionsSendTool {
     backend: Arc<dyn SessionBackend>,
     security: Arc<SecurityPolicy>,
     acp_sessions: Option<AcpSessionReadView>,
+    access: SessionAccess,
 }
 
 impl SessionsSendTool {
-    pub fn new(backend: Arc<dyn SessionBackend>, security: Arc<SecurityPolicy>) -> Self {
+    pub fn new(
+        backend: Arc<dyn SessionBackend>,
+        security: Arc<SecurityPolicy>,
+        access: SessionAccess,
+    ) -> Self {
         Self {
             backend,
             security,
             acp_sessions: None,
+            access,
         }
     }
 
@@ -591,11 +664,13 @@ impl SessionsSendTool {
         backend: Arc<dyn SessionBackend>,
         security: Arc<SecurityPolicy>,
         acp_sessions: AcpSessionReadView,
+        access: SessionAccess,
     ) -> Self {
         Self {
             backend,
             security,
             acp_sessions: Some(acp_sessions),
+            access,
         }
     }
 }
@@ -700,8 +775,8 @@ impl Tool for SessionsSendTool {
             }
         }
 
-        let Some(target_session_key) =
-            resolve_existing_session_key(self.backend.as_ref(), session_id)
+        // Another agent's session reads as missing.
+        let Some(target_session_key) = self.access.resolve(self.backend.as_ref(), session_id)
         else {
             return Ok(session_not_found(session_id));
         };
@@ -1229,6 +1304,106 @@ mod tests {
         (tmp, Arc::new(MetadataBackend::new(inner, metadata)))
     }
 
+    /// Two agents in one daemon: `family` on `telegram.family`, `personal`
+    /// on `telegram.personal`. Alice wrote in the personal bot's chat; Bob's
+    /// chat is recorded as the family agent's own.
+    fn two_agents_backend() -> (TempDir, Arc<dyn SessionBackend>) {
+        seeded_metadata_backend(vec![
+            session_metadata("telegram__alice", None, Some("telegram.personal"), 2),
+            session_metadata("discord__bob", Some("family"), None, 1),
+        ])
+    }
+
+    fn family_scope() -> SessionOwnershipScope {
+        SessionOwnershipScope::with_channels("family", ["telegram.family"])
+    }
+
+    fn family_agent() -> SessionAccess {
+        SessionAccess::Owned(family_scope())
+    }
+
+    #[tokio::test]
+    async fn an_agent_lists_only_its_own_sessions() {
+        let (_tmp, backend) = two_agents_backend();
+        let result = SessionsListTool::new(backend, family_agent())
+            .execute(json!({}))
+            .await
+            .unwrap();
+        assert!(result.output.contains("1 session(s)"), "{}", result.output);
+        assert!(result.output.contains("discord__bob"));
+        assert!(
+            !result.output.contains("telegram__alice"),
+            "the personal agent's chat is not listed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_cannot_read_another_agents_session() {
+        let (_tmp, backend) = two_agents_backend();
+        let tool = SessionsHistoryTool::new(backend, test_security(), family_agent());
+        let theirs = tool
+            .execute(json!({"session_id": "telegram__alice"}))
+            .await
+            .unwrap();
+        assert!(
+            !theirs.success && !theirs.output.contains("Hello from Alice"),
+            "{}",
+            theirs.output
+        );
+        assert_eq!(
+            theirs.error,
+            session_not_found("telegram__alice").error,
+            "another agent's session reads as missing"
+        );
+        let own = tool
+            .execute(json!({"session_id": "discord__bob"}))
+            .await
+            .unwrap();
+        assert!(own.output.contains("Hey from Bob"), "{}", own.output);
+    }
+
+    #[tokio::test]
+    async fn an_agent_cannot_write_into_another_agents_session() {
+        let (_tmp, backend) = two_agents_backend();
+        let tool = SessionsSendTool::new(backend.clone(), test_security(), family_agent());
+        let result = tool
+            .execute(json!({"session_id": "telegram__alice", "message": "planted"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            backend.load("telegram__alice").len(),
+            2,
+            "nothing was appended"
+        );
+        let own = tool
+            .execute(json!({"session_id": "discord__bob", "message": "note"}))
+            .await
+            .unwrap();
+        assert!(own.success, "{:?}", own.error);
+    }
+
+    #[test]
+    fn a_session_with_no_owner_is_no_agents() {
+        let scope = family_scope();
+        assert!(!scope.owns(&session_metadata("legacy", None, None, 1)));
+        assert!(scope.owns(&session_metadata("own", None, Some("telegram.family"), 1)));
+        assert!(
+            !scope.owns(&session_metadata(
+                "moved",
+                Some("personal"),
+                Some("telegram.family"),
+                1
+            )),
+            "a recorded owner wins over the channel"
+        );
+        let typed = SessionOwnershipScope::with_channels("family", ["telegram"]);
+        assert!(
+            typed.owns(&session_metadata("bare", None, Some("telegram.family"), 1)),
+            "a bare binding covers its type, as for the agent's channel tools"
+        );
+    }
+
     // ── Session ID validation tests ─────────────────────────────────
 
     #[test]
@@ -1276,7 +1451,7 @@ mod tests {
     #[tokio::test]
     async fn list_empty_sessions() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsListTool::new(backend);
+        let tool = SessionsListTool::new(backend, SessionAccess::All);
         let result = tool.execute(json!({})).await.unwrap();
         assert!(result.success);
         assert!(result.output.contains("No active sessions"));
@@ -1285,7 +1460,7 @@ mod tests {
     #[tokio::test]
     async fn list_sessions_shows_all() {
         let (_tmp, backend) = seeded_backend();
-        let tool = SessionsListTool::new(backend);
+        let tool = SessionsListTool::new(backend, SessionAccess::All);
         let result = tool.execute(json!({})).await.unwrap();
         assert!(result.success);
         assert!(result.output.contains("2 session(s)"));
@@ -1296,7 +1471,7 @@ mod tests {
     #[tokio::test]
     async fn list_sessions_respects_limit() {
         let (_tmp, backend) = seeded_backend();
-        let tool = SessionsListTool::new(backend);
+        let tool = SessionsListTool::new(backend, SessionAccess::All);
         let result = tool.execute(json!({"limit": 1})).await.unwrap();
         assert!(result.success);
         assert!(result.output.contains("1 session(s)"));
@@ -1305,7 +1480,7 @@ mod tests {
     #[tokio::test]
     async fn list_sessions_extracts_channel() {
         let (_tmp, backend) = seeded_backend();
-        let tool = SessionsListTool::new(backend);
+        let tool = SessionsListTool::new(backend, SessionAccess::All);
         let result = tool.execute(json!({})).await.unwrap();
         assert!(result.output.contains("channel=telegram"));
         assert!(result.output.contains("channel=discord"));
@@ -1314,7 +1489,7 @@ mod tests {
     #[test]
     fn list_tool_name_and_schema() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsListTool::new(backend);
+        let tool = SessionsListTool::new(backend, SessionAccess::All);
         assert_eq!(tool.name(), "sessions_list");
         assert!(tool.parameters_schema()["properties"]["limit"].is_object());
     }
@@ -1324,7 +1499,7 @@ mod tests {
     #[tokio::test]
     async fn history_empty_session() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsHistoryTool::new(backend, test_security());
+        let tool = SessionsHistoryTool::new(backend, test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({"session_id": "nonexistent"}))
             .await
@@ -1336,7 +1511,7 @@ mod tests {
     #[tokio::test]
     async fn history_returns_messages() {
         let (_tmp, backend) = seeded_backend();
-        let tool = SessionsHistoryTool::new(backend, test_security());
+        let tool = SessionsHistoryTool::new(backend, test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({"session_id": "telegram__alice"}))
             .await
@@ -1350,7 +1525,7 @@ mod tests {
     #[tokio::test]
     async fn history_respects_limit() {
         let (_tmp, backend) = seeded_backend();
-        let tool = SessionsHistoryTool::new(backend, test_security());
+        let tool = SessionsHistoryTool::new(backend, test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({"session_id": "telegram__alice", "limit": 1}))
             .await
@@ -1365,7 +1540,7 @@ mod tests {
     #[tokio::test]
     async fn history_missing_session_id() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsHistoryTool::new(backend, test_security());
+        let tool = SessionsHistoryTool::new(backend, test_security(), SessionAccess::All);
         let result = tool.execute(json!({})).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("session_id"));
@@ -1374,7 +1549,7 @@ mod tests {
     #[tokio::test]
     async fn history_rejects_empty_session_id() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsHistoryTool::new(backend, test_security());
+        let tool = SessionsHistoryTool::new(backend, test_security(), SessionAccess::All);
         let result = tool.execute(json!({"session_id": "   "})).await.unwrap();
         assert!(!result.success);
         assert!(result.error.is_some());
@@ -1383,7 +1558,7 @@ mod tests {
     #[test]
     fn history_tool_name_and_schema() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsHistoryTool::new(backend, test_security());
+        let tool = SessionsHistoryTool::new(backend, test_security(), SessionAccess::All);
         assert_eq!(tool.name(), "sessions_history");
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["session_id"].is_object());
@@ -1403,7 +1578,7 @@ mod tests {
         backend
             .append("telegram__alice", &ChatMessage::user("Hello from Alice"))
             .unwrap();
-        let tool = SessionsSendTool::new(backend.clone(), test_security());
+        let tool = SessionsSendTool::new(backend.clone(), test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({
                 "session_id": "telegram__alice",
@@ -1427,7 +1602,7 @@ mod tests {
     #[tokio::test]
     async fn send_to_existing_session() {
         let (_tmp, backend) = seeded_backend();
-        let tool = SessionsSendTool::new(backend.clone(), test_security());
+        let tool = SessionsSendTool::new(backend.clone(), test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({
                 "session_id": "telegram__alice",
@@ -1451,7 +1626,7 @@ mod tests {
                 &ChatMessage::assistant("Existing dashboard message"),
             )
             .unwrap();
-        let tool = SessionsSendTool::new(backend.clone(), test_security());
+        let tool = SessionsSendTool::new(backend.clone(), test_security(), SessionAccess::All);
 
         let result = tool
             .execute(json!({
@@ -1474,7 +1649,7 @@ mod tests {
     #[tokio::test]
     async fn send_rejects_unknown_session() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsSendTool::new(backend.clone(), test_security());
+        let tool = SessionsSendTool::new(backend.clone(), test_security(), SessionAccess::All);
 
         let result = tool
             .execute(json!({
@@ -1499,7 +1674,7 @@ mod tests {
     #[tokio::test]
     async fn send_rejects_empty_message() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsSendTool::new(backend, test_security());
+        let tool = SessionsSendTool::new(backend, test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({
                 "session_id": "telegram__alice",
@@ -1514,7 +1689,7 @@ mod tests {
     #[tokio::test]
     async fn send_rejects_empty_session_id() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsSendTool::new(backend, test_security());
+        let tool = SessionsSendTool::new(backend, test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({
                 "session_id": "",
@@ -1529,7 +1704,7 @@ mod tests {
     #[tokio::test]
     async fn send_rejects_non_alphanumeric_session_id() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsSendTool::new(backend, test_security());
+        let tool = SessionsSendTool::new(backend, test_security(), SessionAccess::All);
         let result = tool
             .execute(json!({
                 "session_id": "///",
@@ -1544,7 +1719,7 @@ mod tests {
     #[tokio::test]
     async fn send_missing_session_id() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsSendTool::new(backend, test_security());
+        let tool = SessionsSendTool::new(backend, test_security(), SessionAccess::All);
         let result = tool.execute(json!({"message": "hi"})).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("session_id"));
@@ -1553,7 +1728,7 @@ mod tests {
     #[tokio::test]
     async fn send_missing_message() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsSendTool::new(backend, test_security());
+        let tool = SessionsSendTool::new(backend, test_security(), SessionAccess::All);
         let result = tool.execute(json!({"session_id": "telegram__alice"})).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("message"));
@@ -1562,7 +1737,7 @@ mod tests {
     #[test]
     fn send_tool_name_and_schema() {
         let (_tmp, backend) = test_backend();
-        let tool = SessionsSendTool::new(backend, test_security());
+        let tool = SessionsSendTool::new(backend, test_security(), SessionAccess::All);
         assert_eq!(tool.name(), "sessions_send");
         let description = tool.description();
         assert!(description.contains("Deprecated legacy compatibility tool"));
@@ -2127,8 +2302,14 @@ mod tests {
         let (_acp_tmp, _store, view, current, other, _foreign) = acp_fixture();
         let (_chat_tmp, backend) = test_backend();
         let current_tool = SessionsCurrentTool::with_acp_sessions(backend.clone(), view.clone());
-        let list_tool = SessionsListTool::with_acp_sessions(backend.clone(), view.clone());
-        let history_tool = SessionsHistoryTool::with_acp_sessions(backend, test_security(), view);
+        let list_tool =
+            SessionsListTool::with_acp_sessions(backend.clone(), view.clone(), SessionAccess::All);
+        let history_tool = SessionsHistoryTool::with_acp_sessions(
+            backend,
+            test_security(),
+            view,
+            SessionAccess::All,
+        );
 
         zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(Some(current.clone()), async {
@@ -2185,8 +2366,14 @@ mod tests {
         assert!(store.mark_session_killed(&other).unwrap());
         assert!(store.mark_session_killed(&foreign).unwrap());
         let (_chat_tmp, backend) = test_backend();
-        let list = SessionsListTool::with_acp_sessions(backend.clone(), view.clone());
-        let history = SessionsHistoryTool::with_acp_sessions(backend, test_security(), view);
+        let list =
+            SessionsListTool::with_acp_sessions(backend.clone(), view.clone(), SessionAccess::All);
+        let history = SessionsHistoryTool::with_acp_sessions(
+            backend,
+            test_security(),
+            view,
+            SessionAccess::All,
+        );
 
         zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(Some(current.clone()), async {
@@ -2243,7 +2430,7 @@ mod tests {
         };
         let backend: Arc<dyn SessionBackend> =
             Arc::new(MetadataBackend::new(inner, vec![old_chat]));
-        let tool = SessionsListTool::with_acp_sessions(backend, view);
+        let tool = SessionsListTool::with_acp_sessions(backend, view, SessionAccess::All);
 
         let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(Some(current.clone()), tool.execute(json!({"limit": 1})))
@@ -2258,7 +2445,7 @@ mod tests {
     async fn non_acp_invocation_for_same_alias_remains_chat_only() {
         let (_acp_tmp, _store, view, current, _other, _foreign) = acp_fixture();
         let (_chat_tmp, backend) = seeded_backend();
-        let tool = SessionsListTool::with_acp_sessions(backend, view);
+        let tool = SessionsListTool::with_acp_sessions(backend, view, SessionAccess::All);
 
         let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(Some("telegram__alice".into()), tool.execute(json!({})))
@@ -2273,9 +2460,14 @@ mod tests {
     async fn foreign_acp_uuid_is_indistinguishable_from_unknown_and_send_is_unsupported() {
         let (_acp_tmp, store, view, current, _other, foreign) = acp_fixture();
         let (_chat_tmp, backend) = test_backend();
-        let history =
-            SessionsHistoryTool::with_acp_sessions(backend.clone(), test_security(), view.clone());
-        let send = SessionsSendTool::with_acp_sessions(backend, test_security(), view);
+        let history = SessionsHistoryTool::with_acp_sessions(
+            backend.clone(),
+            test_security(),
+            view.clone(),
+            SessionAccess::All,
+        );
+        let send =
+            SessionsSendTool::with_acp_sessions(backend, test_security(), view, SessionAccess::All);
         let unknown = "missing-acp-session";
 
         zeroclaw_api::TOOL_LOOP_SESSION_KEY
@@ -2338,7 +2530,12 @@ mod tests {
         backend
             .append(chat_uuid, &ChatMessage::user("uuid chat message"))
             .unwrap();
-        let history = SessionsHistoryTool::with_acp_sessions(backend, test_security(), view);
+        let history = SessionsHistoryTool::with_acp_sessions(
+            backend,
+            test_security(),
+            view,
+            SessionAccess::All,
+        );
 
         let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(
@@ -2358,8 +2555,14 @@ mod tests {
         backend
             .append(&current, &ChatMessage::user("colliding chat message"))
             .unwrap();
-        let list = SessionsListTool::with_acp_sessions(backend.clone(), view.clone());
-        let history = SessionsHistoryTool::with_acp_sessions(backend, test_security(), view);
+        let list =
+            SessionsListTool::with_acp_sessions(backend.clone(), view.clone(), SessionAccess::All);
+        let history = SessionsHistoryTool::with_acp_sessions(
+            backend,
+            test_security(),
+            view,
+            SessionAccess::All,
+        );
 
         zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(Some(current.clone()), async {
@@ -2387,7 +2590,7 @@ mod tests {
                 &ChatMessage::user("colliding foreign chat message"),
             )
             .unwrap();
-        let list = SessionsListTool::with_acp_sessions(backend, view);
+        let list = SessionsListTool::with_acp_sessions(backend, view, SessionAccess::All);
 
         let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(Some(current), list.execute(json!({})))

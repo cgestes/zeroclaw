@@ -827,14 +827,7 @@ async fn drain_channel_generation_without_dispatcher(
         };
         let agent = agent.lock().await;
         let handles = agent.channel_handles();
-        crate::agent::loop_::refresh_channel_handles(
-            &prepared.configured,
-            &handles.ask_user,
-            &handles.channel_room,
-            &handles.reaction,
-            &handles.poll,
-            &handles.escalate,
-        );
+        crate::agent::loop_::refresh_channel_handles(&prepared.configured, handles);
     }
     drain_wait.wait().await;
     schedule_daemon_reload_from_parts(reload_tx, gateway_shutdown_tx, "config-channel-generation");
@@ -863,14 +856,7 @@ async fn refresh_live_channel_handles_between_configs_detached(
         };
         let agent = agent.lock().await;
         let handles = agent.channel_handles();
-        crate::agent::loop_::refresh_channel_handles(
-            &configured,
-            &handles.ask_user,
-            &handles.channel_room,
-            &handles.reaction,
-            &handles.poll,
-            &handles.escalate,
-        );
+        crate::agent::loop_::refresh_channel_handles(&configured, handles);
     }
 }
 
@@ -2805,9 +2791,10 @@ impl RpcDispatcher {
         let Some(factory) = self.local_session_channel_factory.as_ref() else {
             return;
         };
-        for (name, channel) in factory(self.ctx.config.clone(), agent_alias.to_string()) {
-            agent.channel_handles().register_channel(name, channel);
-        }
+        let available = factory(self.ctx.config.clone(), agent_alias.to_string());
+        agent
+            .channel_handles()
+            .fill(&self.ctx.config.read(), &available);
     }
 
     fn prepare_channel_generation_revocation(
@@ -46864,6 +46851,7 @@ mod tests {
 
     fn minimal_test_agent() -> crate::agent::agent::Agent {
         crate::agent::agent::Agent::builder()
+            .agent_alias("test-agent".into())
             .model_provider(Box::new(DummyModelProvider))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                 vec![],
@@ -46884,7 +46872,12 @@ mod tests {
             4,
             Arc::new(SessionActorQueue::new(1, 1, 1)),
         ));
-        let ctx = RpcContext::minimal(Config::default(), sessions);
+        // The factory serves `test-agent`; its handles keep to that agent.
+        let mut config = Config::default();
+        config
+            .agents
+            .insert("test-agent".into(), Default::default());
+        let ctx = RpcContext::minimal(config, sessions);
         let (channel_tx, _channel_rx) = tokio::sync::mpsc::channel(4);
         let channel_rpc = Arc::new(RpcOutbound::new(channel_tx));
         let pending = Arc::clone(&ctx.approval_pending);

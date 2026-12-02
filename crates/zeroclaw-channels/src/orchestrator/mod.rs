@@ -14573,61 +14573,12 @@ pub fn build_channel_map(
     configured_channel_map(&configured)
 }
 
-fn channel_map_for_agent(
-    config: &Config,
-    agent_alias: &str,
-    available: &HashMap<String, Arc<dyn Channel>>,
-) -> HashMap<String, Arc<dyn Channel>> {
-    let Some(agent) = config.agents.get(agent_alias).filter(|agent| agent.enabled) else {
-        return HashMap::new();
-    };
-    if config
-        .agents
-        .values()
-        .all(|agent| agent.channels.is_empty())
-    {
-        return available.clone();
-    }
-
-    let mut selected = HashMap::new();
-    for binding in &agent.channels {
-        let binding = binding.as_str();
-        for (key, channel) in available {
-            let matches = key == binding
-                || (!binding.contains('.')
-                    && key
-                        .strip_prefix(binding)
-                        .is_some_and(|suffix| suffix.starts_with('.')));
-            if matches {
-                selected.insert(key.clone(), Arc::clone(channel));
-            }
-        }
-    }
-
-    let mut singleton_by_type: HashMap<String, Option<Arc<dyn Channel>>> = HashMap::new();
-    for (key, channel) in &selected {
-        let Some((channel_type, _)) = key.split_once('.') else {
-            continue;
-        };
-        singleton_by_type
-            .entry(channel_type.to_string())
-            .and_modify(|singleton| *singleton = None)
-            .or_insert_with(|| Some(Arc::clone(channel)));
-    }
-    for (channel_type, channel) in singleton_by_type {
-        if let Some(channel) = channel {
-            selected.entry(channel_type).or_insert(channel);
-        }
-    }
-    selected
-}
-
 pub fn build_channel_map_for_agent(
     config: &Config,
     agent_alias: &str,
 ) -> HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>> {
     let available = build_channel_map(config);
-    channel_map_for_agent(config, agent_alias, &available)
+    config.agent_channel_map(agent_alias, &available)
 }
 
 pub fn live_channel_map_for_agent(
@@ -14638,7 +14589,7 @@ pub fn live_channel_map_for_agent(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_deref()
-        .map(|available| channel_map_for_agent(config, agent_alias, available))
+        .map(|available| config.agent_channel_map(agent_alias, available))
         .unwrap_or_default()
 }
 
@@ -14661,34 +14612,15 @@ pub fn build_local_rpc_session_channels(
     live_channel_map_for_agent(&snapshot, &agent_alias)
 }
 
+/// Fill an agent's tool `handles` with its configured channels, and only
+/// those (`AgentChannelHandles::fill`). Returns their names.
 pub fn register_channels_for_tools(
     config: &Config,
-    ask_user_handle: &Option<tools::PerToolChannelHandle>,
-    channel_room_handle: &Option<tools::PerToolChannelHandle>,
-    reaction_handle: &Option<tools::PerToolChannelHandle>,
-    poll_handle: &Option<tools::PerToolChannelHandle>,
-    escalate_handle: &Option<tools::PerToolChannelHandle>,
+    handles: &zeroclaw_runtime::agent::agent::AgentChannelHandles,
 ) -> Vec<String> {
     let config_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
     let configured = collect_configured_channels(&config_arc, "", &[], None, None, None);
-
-    let handles = [
-        ask_user_handle.as_ref(),
-        channel_room_handle.as_ref(),
-        reaction_handle.as_ref(),
-        poll_handle.as_ref(),
-        escalate_handle.as_ref(),
-    ];
-
-    let map = configured_channel_map(&configured);
-    for (key, channel) in &map {
-        for handle in handles.iter().flatten() {
-            handle.write().insert(key.clone(), Arc::clone(channel));
-        }
-    }
-    let mut names: Vec<String> = map.keys().cloned().collect();
-    names.sort();
-    names
+    handles.fill(config, &configured_channel_map(&configured))
 }
 
 /// Resolve the `transcription_provider` configured on the enabled agent that
@@ -17719,38 +17651,20 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 .expect("channels_by_name initialized on first iteration"),
         );
 
-        // Wire this agent's reaction / ask_user / channel room / escalate tool handles
-        // into the shared `channels_by_name` map.
-        {
-            let mut map = reaction_handle_ch.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = ask_user_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = channel_room_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = poll_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = escalate_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
+        // Wire this agent's reaction / ask_user / channel room / poll / escalate
+        // tool handles to the channels bound to this agent only. The shared
+        // `channels_by_name` map holds every agent's channels: handing it to
+        // the tools let one agent post, react and create rooms through
+        // another agent's bot.
+        zeroclaw_runtime::agent::agent::AgentChannelHandles::new(
+            agent_alias.as_str(),
+            ask_user_handle_ch.clone(),
+            channel_room_handle_ch.clone(),
+            reaction_handle_ch.clone(),
+            poll_handle_ch.clone(),
+            escalate_handle_ch.clone(),
+        )
+        .fill(&config, channels_by_name.as_ref());
 
         let mut provider_cache_seed: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         provider_cache_seed.insert(provider_name.clone(), Arc::clone(&model_provider));
@@ -22707,6 +22621,65 @@ temperature = 0.3
             "channels the agent is not bound to stay out of its map"
         );
         assert!(live_channel_map_for_agent(&config, "unknown").is_empty());
+    }
+
+    /// Two agents in one daemon, each with its own Telegram bot: what one
+    /// agent's channel tools (poll, reaction, channel_room, ask_user,
+    /// escalate) may use.
+    #[test]
+    fn an_agents_channel_tools_reach_only_its_own_bots() {
+        let mut config = Config::default();
+        config.agents.insert(
+            "family".into(),
+            daemon_factory_agent(&["telegram.family"], true),
+        );
+        config.agents.insert(
+            "personal".into(),
+            daemon_factory_agent(&["telegram.personal", "slack.main"], true),
+        );
+        let family_bot = mock_channel("telegram");
+        let available: HashMap<String, Arc<dyn Channel>> = [
+            ("telegram.family", Arc::clone(&family_bot)),
+            ("telegram.personal", mock_channel("telegram")),
+            ("slack.main", mock_channel("slack")),
+        ]
+        .into_iter()
+        .map(|(key, channel)| (key.to_string(), channel))
+        .collect();
+        let handles: Vec<tools::PerToolChannelHandle> = (0..2)
+            .map(|_| Arc::new(parking_lot::RwLock::new(HashMap::new())))
+            .collect();
+        let family = |alias: &str| {
+            zeroclaw_runtime::agent::agent::AgentChannelHandles::new(
+                alias,
+                Some(Arc::clone(&handles[0])),
+                None,
+                Arc::clone(&handles[1]),
+                None,
+                None,
+            )
+        };
+
+        let names = family("family").fill(&config, &available);
+
+        assert_eq!(names, ["telegram", "telegram.family"]);
+        for handle in &handles {
+            let map = handle.read();
+            assert!(Arc::ptr_eq(&map["telegram.family"], &family_bot));
+            assert!(
+                Arc::ptr_eq(&map["telegram"], &family_bot),
+                "a bare `telegram` is the agent's own bot"
+            );
+            assert!(
+                !map.contains_key("telegram.personal") && !map.contains_key("slack.main"),
+                "another agent's bots are out of reach: {:?}",
+                map.keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            family("unknown").fill(&config, &available).is_empty(),
+            "an unknown agent reaches nothing"
+        );
     }
 
     #[tokio::test]

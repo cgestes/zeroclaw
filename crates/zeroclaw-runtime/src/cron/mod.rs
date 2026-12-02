@@ -156,6 +156,53 @@ pub(crate) fn add_shell_job_with_runtime(
     )
 }
 
+/// Point an announcing `delivery` at `agent_alias`'s own channel, named as
+/// the agent binds it. A job announces only through its own agent's
+/// channels: naming another agent's bot (`telegram.<its alias>`) is refused,
+/// so one agent can't post as another. See [`Config::agent_send_channel`].
+pub fn claim_delivery_channel(
+    config: &Config,
+    agent_alias: &str,
+    delivery: &mut DeliveryConfig,
+) -> Result<()> {
+    if !delivery.mode.eq_ignore_ascii_case("announce") {
+        return Ok(());
+    }
+    let Some(channel) = delivery.channel.as_deref() else {
+        return Ok(());
+    };
+    match config.agent_send_channel(agent_alias, channel) {
+        Some(own) => {
+            delivery.channel = Some(own);
+            Ok(())
+        }
+        None => {
+            let own: Vec<&str> = config
+                .agents
+                .get(agent_alias)
+                .map(|agent| agent.channels.iter().map(|c| c.as_str()).collect())
+                .unwrap_or_default();
+            bail!(
+                "agent '{agent_alias}' can't deliver through '{}': it isn't one of its channels ({})",
+                channel.trim(),
+                if own.is_empty() { "it has none".to_string() } else { own.join(", ") }
+            )
+        }
+    }
+}
+
+/// Check `agent_alias`'s job `delivery` before it is stored: its shape
+/// ([`validate_delivery_config`]), then a channel of that agent's
+/// ([`claim_delivery_channel`]).
+pub(crate) fn check_delivery(
+    config: &Config,
+    agent_alias: &str,
+    delivery: &mut DeliveryConfig,
+) -> Result<()> {
+    validate_delivery_config(Some(delivery))?;
+    claim_delivery_channel(config, agent_alias.trim(), delivery)
+}
+
 pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()> {
     let Some(delivery) = delivery else {
         return Ok(());

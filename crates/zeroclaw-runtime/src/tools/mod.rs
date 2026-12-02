@@ -141,8 +141,8 @@ pub use zeroclaw_tools::send_via::{
     AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
 pub use zeroclaw_tools::sessions::{
-    AcpSessionReadView, SessionDeleteTool, SessionResetTool, SessionsCurrentTool,
-    SessionsHistoryTool, SessionsListTool, SessionsSendTool,
+    AcpSessionReadView, SessionAccess, SessionDeleteTool, SessionOwnershipScope, SessionResetTool,
+    SessionsCurrentTool, SessionsHistoryTool, SessionsListTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
@@ -3372,6 +3372,27 @@ fn all_tools_with_runtime_on_thread(
         && let Ok(backend) =
             zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
     {
+        // With several agents in one daemon, each lists, reads and writes
+        // only its own sessions: those recorded as its own, or held on one of
+        // its channels. One agent must never see or steer another's chats.
+        let session_access = if root_config.isolates_agents() {
+            SessionAccess::Owned(SessionOwnershipScope::with_channels(
+                agent_alias,
+                root_config
+                    .agents
+                    .get(agent_alias)
+                    .map(|agent| {
+                        agent
+                            .channels
+                            .iter()
+                            .map(|c| c.as_str().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_else(Vec::new),
+            ))
+        } else {
+            SessionAccess::All
+        };
         if let Some(acp_sessions) = acp_sessions {
             register_tool!(
                 "sessions_current",
@@ -3385,6 +3406,7 @@ fn all_tools_with_runtime_on_thread(
                 Arc::new(SessionsListTool::with_acp_sessions(
                     backend.clone(),
                     acp_sessions.clone(),
+                    session_access.clone()
                 ))
             );
             register_tool!(
@@ -3393,6 +3415,7 @@ fn all_tools_with_runtime_on_thread(
                     backend.clone(),
                     security.clone(),
                     acp_sessions.clone(),
+                    session_access.clone()
                 ))
             );
             register_tool!(
@@ -3401,6 +3424,7 @@ fn all_tools_with_runtime_on_thread(
                     backend,
                     security.clone(),
                     acp_sessions,
+                    session_access.clone()
                 ))
             );
         } else {
@@ -3410,15 +3434,26 @@ fn all_tools_with_runtime_on_thread(
             );
             register_tool!(
                 "sessions_list",
-                Arc::new(SessionsListTool::new(backend.clone()))
+                Arc::new(SessionsListTool::new(
+                    backend.clone(),
+                    session_access.clone()
+                ))
             );
             register_tool!(
                 "sessions_history",
-                Arc::new(SessionsHistoryTool::new(backend.clone(), security.clone(),))
+                Arc::new(SessionsHistoryTool::new(
+                    backend.clone(),
+                    security.clone(),
+                    session_access.clone()
+                ))
             );
             register_tool!(
                 "sessions_send",
-                Arc::new(SessionsSendTool::new(backend, security.clone()))
+                Arc::new(SessionsSendTool::new(
+                    backend,
+                    security.clone(),
+                    session_access
+                ))
             );
         }
     }
