@@ -411,7 +411,7 @@ pub async fn handle_api_status(
     // populated `[channels.<type>.<alias>]` is a separate dashboard row.
     let mut channels = BTreeMap::new();
     for info in config.channels_by_alias() {
-        let composite = format!("{}.{}", info.channel_type, info.alias);
+        let composite = info.channel_ref();
         channels.insert(composite, true);
     }
 
@@ -1603,7 +1603,7 @@ pub async fn handle_api_channels(
         .channels_by_alias()
         .into_iter()
         .map(|info| {
-            let composite = format!("{}.{}", info.channel_type, info.alias);
+            let composite = info.channel_ref();
             let compiled_key = compiled_readiness_key_for_alias(&config, &info);
             let compiled = zeroclaw_channels::listing::is_channel_type_compiled(compiled_key);
             let readiness = channel_readiness(&config, &info, &health, &state);
@@ -1673,7 +1673,7 @@ pub async fn handle_api_channel_relink(
     let Some(info) = config
         .channels_by_alias()
         .into_iter()
-        .find(|info| format!("{}.{}", info.channel_type, info.alias) == channel)
+        .find(|info| info.channel_ref() == channel)
     else {
         return (
             StatusCode::NOT_FOUND,

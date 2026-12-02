@@ -4756,6 +4756,15 @@ pub struct ChannelAliasInfo {
     pub enabled: bool,
 }
 
+impl ChannelAliasInfo {
+    /// The channel's dotted ref, `<type>.<alias>`, with the type as the
+    /// schema spells it (kebab: `nextcloud-talk.home`).
+    #[must_use]
+    pub fn channel_ref(&self) -> String {
+        format!("{}.{}", self.channel_type, self.alias)
+    }
+}
+
 impl Config {
     /// Resolve the configured alias values valid for an [`crate::traits::AliasSource`].
     /// Two-tier sources return dotted `<type>.<alias>` keys; flat sources

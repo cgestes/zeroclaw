@@ -14546,7 +14546,7 @@ impl ActiveChannelAliases {
                 .filter(|channel| channel.enabled && channel.channel_type == channel_key)
                 .collect();
             match enabled_aliases.as_slice() {
-                [channel] => vec![format!("{}.{}", channel.channel_type, channel.alias)],
+                [channel] => vec![channel.channel_ref()],
                 _ => vec![channel_key.to_string()],
             }
         };
