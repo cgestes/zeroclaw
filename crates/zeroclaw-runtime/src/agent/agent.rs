@@ -838,6 +838,16 @@ impl AgentChannelHandles {
         }
     }
 
+    /// Fill these handles from the channel factory the binary registered:
+    /// the daemon's running channels, or, for a gateway alone or the CLI,
+    /// this agent's built from `config`. Returns the channel names.
+    pub fn seed(&self, config: &Config) -> Vec<String> {
+        self.fill(
+            config,
+            &crate::agent::loop_::factory_channel_map(config, &self.agent_alias),
+        )
+    }
+
     /// Add the channels of `available` this agent may use, and only those:
     /// a tool must never reach another agent's channel. Returns their names,
     /// sorted.
