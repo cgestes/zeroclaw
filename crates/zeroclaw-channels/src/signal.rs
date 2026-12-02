@@ -1009,7 +1009,7 @@ fn marker_label(kind: MarkerKind) -> &'static str {
         MarkerKind::Image => "IMAGE",
         MarkerKind::Audio => "AUDIO",
         MarkerKind::Video => "VIDEO",
-        MarkerKind::Document => "DOCUMENT",
+        MarkerKind::Document | MarkerKind::Pdf => "DOCUMENT",
     }
 }
 
