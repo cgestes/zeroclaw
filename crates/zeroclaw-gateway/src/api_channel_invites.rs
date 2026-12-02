@@ -100,10 +100,12 @@ pub async fn handle_create(
 ) -> Response {
     let channel_type = body.channel_type.trim();
     let alias = body.alias.trim();
-    if channel_type != "telegram" {
+    if !invites::redeemable(channel_type) {
         return error_response(ConfigApiError::new(
             ConfigApiCode::ValidationFailed,
-            format!("channel type `{channel_type}` has no invites (supported: telegram)"),
+            format!(
+                "channel type `{channel_type}` has no invites in this build (supported: telegram, with the Telegram channel built in)"
+            ),
         ));
     }
     if let Err(denied) = authorize(&state, &principal, channel_type, alias).await {
