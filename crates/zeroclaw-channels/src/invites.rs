@@ -102,6 +102,12 @@ fn invites() -> MutexGuard<'static, HashMap<String, Invite>> {
     all
 }
 
+/// Whether this build redeems invites to `channel_type`: only the Telegram
+/// channel does, and only when it is built in.
+pub fn redeemable(channel_type: &str) -> bool {
+    cfg!(feature = "channel-telegram") && channel_type == "telegram"
+}
+
 fn channel_ref(channel_type: &str, alias: &str) -> String {
     format!("{channel_type}.{alias}")
 }
@@ -252,6 +258,12 @@ mod tests {
             Redemption::Ready(held) => held,
             other => panic!("expected a waiting invite, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_telegram_redeems_and_only_when_built_in() {
+        assert_eq!(redeemable("telegram"), cfg!(feature = "channel-telegram"));
+        assert!(!redeemable("slack"));
     }
 
     #[test]
