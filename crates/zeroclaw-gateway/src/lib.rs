@@ -10,6 +10,7 @@ pub mod acp;
 pub mod agent_owned_state;
 pub mod api;
 pub mod api_browse;
+pub mod api_channel_invites;
 pub mod api_config;
 pub mod api_logs;
 pub mod api_oidc;
@@ -1023,6 +1024,14 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
         .route(
             "/api/channels/bind",
             post(api_config::handle_api_channel_bind),
+        )
+        .route(
+            "/api/channels/invites",
+            post(api_channel_invites::handle_create),
+        )
+        .route(
+            "/api/channels/invites/{id}",
+            get(api_channel_invites::handle_status).delete(api_channel_invites::handle_cancel),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             route_auth,

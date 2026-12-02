@@ -5076,14 +5076,23 @@ impl TelegramChannel {
         // only the identity that would be *written* lets an `ignore` naming the
         // username pass a bind whose numeric id is the one persisted, and every
         // later message from that account is then rejected by the inbound gate.
+        self.deny_conflict_in(&config.read(), identities)
+    }
+
+    /// The conflict message when an `ignore` in `config` denies any of the
+    /// sender's `identities`, compared as the inbound gate compares them.
+    fn deny_conflict_in(
+        &self,
+        config: &zeroclaw_config::schema::Config,
+        identities: &[String],
+    ) -> Option<String> {
         let normalized: Vec<String> = identities
             .iter()
             .map(|identity| Self::normalize_identity(identity))
             .collect();
         let borrowed: Vec<&str> = normalized.iter().map(String::as_str).collect();
-        let cfg = config.read();
         crate::identity_persist::external_peer_deny_conflict(
-            &cfg,
+            config,
             "telegram",
             &self.alias,
             &borrowed,
@@ -5129,18 +5138,7 @@ impl TelegramChannel {
                     ),
                     "Telegram startup pairing is no longer available"
                 );
-                let normalized: Vec<String> = identities
-                    .iter()
-                    .map(|id| Self::normalize_identity(id))
-                    .collect();
-                let borrowed: Vec<&str> = normalized.iter().map(String::as_str).collect();
-                if let Some(conflict) = crate::identity_persist::external_peer_deny_conflict(
-                    config,
-                    "telegram",
-                    &self.alias,
-                    &borrowed,
-                    |entry, user| Self::normalize_identity(entry) == user,
-                ) {
+                if let Some(conflict) = self.deny_conflict_in(config, identities) {
                     anyhow::bail!(conflict);
                 }
                 Ok(())
@@ -5150,13 +5148,18 @@ impl TelegramChannel {
     }
 
     fn extract_bind_code(text: &str) -> Option<&str> {
+        Self::command_argument(text, TELEGRAM_BIND_COMMAND)
+    }
+
+    /// The first argument of `command` (`/bind`, `/start`) in `text`, also
+    /// when the command is addressed to the bot (`/start@bot`).
+    fn command_argument<'a>(text: &'a str, command: &str) -> Option<&'a str> {
         let mut parts = text.split_whitespace();
-        let command = parts.next()?;
-        let base_command = command.split('@').next().unwrap_or(command);
-        if base_command != TELEGRAM_BIND_COMMAND {
+        let first = parts.next()?;
+        if first.split('@').next() != Some(command) {
             return None;
         }
-        parts.next().map(str::trim).filter(|code| !code.is_empty())
+        parts.next()
     }
 
     fn pairing_code_active(&self) -> bool {
@@ -6074,6 +6077,144 @@ impl TelegramChannel {
             return true;
         }
         false
+    }
+
+    /// The parameter of `/start <param>` in a private chat from a person:
+    /// what a deep link `t.me/<bot>?start=<param>` sends when it is opened.
+    fn deep_link_parameter(message: &serde_json::Value) -> Option<&str> {
+        if message
+            .pointer("/chat/type")
+            .and_then(serde_json::Value::as_str)
+            != Some("private")
+            || message
+                .pointer("/from/is_bot")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            return None;
+        }
+        Self::command_argument(message.get("text")?.as_str()?, "/start")
+    }
+
+    /// Opening one of this bot's invite links ([`crate::invites`]): let the
+    /// sender in ([`Self::admit`]) and greet them. True when the update was
+    /// handled here. A stranger opening a used or expired link is told so;
+    /// any other `/start` parameter goes on as before.
+    async fn redeem_invite(&self, update: &serde_json::Value) -> bool {
+        use crate::invites::Redemption;
+        let Some(message) = update.get("message") else {
+            return false;
+        };
+        let Some(code) = Self::deep_link_parameter(message) else {
+            return false;
+        };
+        let Some(chat_id) = message
+            .pointer("/chat/id")
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return false;
+        };
+        let identities = Self::authorization_identities(message);
+        let allowed = self.is_any_user_allowed(identities.iter().map(String::as_str));
+        let reply = match crate::invites::reserve("telegram", &self.alias, code) {
+            Redemption::Ready(reservation) => {
+                match Box::pin(self.admit(message, &identities, allowed)).await {
+                    Ok(joined) => {
+                        let welcome = reservation
+                            .welcome
+                            .clone()
+                            .unwrap_or_else(|| "✅ You can chat with this bot now.".into());
+                        reservation.commit(joined);
+                        welcome
+                    }
+                    // Dropping the reservation hands the invite back.
+                    Err(why) => why.into(),
+                }
+            }
+            Redemption::Gone if !allowed => {
+                "⌛ This invite link has expired or was already used. Ask whoever sent it for a new one."
+                    .into()
+            }
+            Redemption::Gone | Redemption::Unknown => return false,
+        };
+        let _ = self
+            .send(&SendMessage::new(reply, chat_id.to_string()))
+            .await;
+        true
+    }
+
+    /// Let the sender of `message` chat with this bot by numeric ID, through
+    /// the checked write `/bind` makes; nothing is written when they are
+    /// `allowed` already. The error is the reply to send.
+    async fn admit(
+        &self,
+        message: &serde_json::Value,
+        identities: &[String],
+        allowed: bool,
+    ) -> Result<crate::invites::Joined, &'static str> {
+        let from = message.get("from");
+        let field = |key: &str| {
+            from.and_then(|f| f.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let identity = from
+            .and_then(|f| f.get("id"))
+            .and_then(serde_json::Value::as_i64)
+            .map(|id| id.to_string())
+            .ok_or("❌ Could not identify your Telegram account. Open the invite link again.")?;
+        if !allowed {
+            // Invites save through the live config, like `/bind`. Without it
+            // the grant would be reported and never made.
+            if self.persist.is_none() {
+                return Err(
+                    "❌ This bot can't save who may chat with it, so nothing changed. Ask whoever sent the link.",
+                );
+            }
+            // Asked before saving: an `ignore` would keep refusing this account.
+            if self.pairing_deny_conflict(identities).is_some() {
+                return Err(
+                    "❌ This bot's settings block your account, so the invite can't let you in. Ask whoever sent it.",
+                );
+            }
+            Box::pin(crate::identity_persist::persist_external_peer_checked(
+                self.persist.as_ref(),
+                "telegram",
+                &self.alias,
+                &identity,
+                |entry, user| Self::normalize_identity(entry) == user,
+                None,
+                |config| match self.deny_conflict_in(config, identities) {
+                    Some(conflict) => anyhow::bail!(conflict),
+                    None => Ok(()),
+                },
+            ))
+            .await
+            .map_err(|e| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"e": e.to_string()})),
+                    "invite not used: could not save the allowlist"
+                );
+                "❌ Could not save the invite, so nothing changed. The link still works: try again in a moment."
+            })?;
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Channel)
+                    .with_attrs(::serde_json::json!({"alias": self.alias.as_str()})),
+                "invite used: allowed the account that opened it"
+            );
+        }
+        Ok(crate::invites::Joined {
+            identity,
+            username: field("username"),
+            first_name: field("first_name"),
+            last_name: field("last_name"),
+            already_allowed: allowed,
+        })
     }
 
     async fn handle_unauthorized_message(&self, update: &serde_json::Value) {
@@ -9001,6 +9142,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         // transient failure must abort this update's processing entirely
         // (not fall through to the next parser) so the offset stays put and
         // the next poll retries it.
+        if Box::pin(self.redeem_invite(update)).await {
+            if uid.is_some() {
+                *transient_retry = None;
+            }
+            return UpdateOutcome::Advanced;
+        }
         self.observe_forum_topic_service(update);
         let disposition = if let Some(m) = self.parse_update_message(update) {
             UpdateDisposition::Parsed(Box::new(m))
@@ -23521,6 +23668,233 @@ mod tests {
     // actually enqueued (or permanently skipped) — never past an update
     // whose parsing failed transiently or whose delivery never completed.
     // ─────────────────────────────────────────────────────────────────────
+
+    /// A Telegram channel on alias `alias` whose peers come from a live,
+    /// saved config, as the daemon builds it, talking to `api`.
+    async fn invite_channel(
+        dir: &tempfile::TempDir,
+        alias: &str,
+        peers: &[&str],
+        api: String,
+    ) -> (TelegramChannel, LiveConfigAuthority) {
+        use zeroclaw_config::multi_agent::{PeerGroupConfig, PeerUsername};
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        config
+            .channels
+            .telegram
+            .insert(alias.into(), TelegramConfig::default());
+        if !peers.is_empty() {
+            config.peer_groups.insert(
+                format!("telegram_{alias}"),
+                PeerGroupConfig {
+                    channel: format!("telegram.{alias}").as_str().into(),
+                    external_peers: peers.iter().map(|p| PeerUsername::new(*p)).collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        config.save().await.expect("save isolated config");
+        let authority = LiveConfigAuthority::new(config);
+        let live = authority.live_handle();
+        let alias_owned = alias.to_owned();
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            alias,
+            Arc::new(move || live.read().channel_external_peers("telegram", &alias_owned)),
+            false,
+        )
+        .with_persistence_authority(authority.clone())
+        .with_mock_api_base(api);
+        (channel, authority)
+    }
+
+    /// `/start <param>` from `sender`, as opening `t.me/<bot>?start=<param>`
+    /// sends it.
+    fn start_update(sender: i64, username: &str, param: &str) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 7,
+            "message": {
+                "message_id": 3,
+                "chat": {"id": sender, "type": "private"},
+                "from": {"id": sender, "is_bot": false, "username": username, "first_name": "Nikki", "last_name": "K"},
+                "text": format!("/start {param}"),
+            }
+        })
+    }
+
+    async fn sent_texts(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/sendMessage"))
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter_map(|body| body["text"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    async fn ok_telegram() -> wiremock::MockServer {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn an_invite_link_lets_in_whoever_opens_it() {
+        let server = ok_telegram().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (channel, authority) =
+            invite_channel(&dir, "invite_opened", &["1789202166"], server.uri()).await;
+        let issued = crate::invites::issue(
+            "telegram",
+            "invite_opened",
+            std::time::Duration::from_secs(600),
+            Some("Hi! I'm the family's assistant.".into()),
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChannelMessage>(4);
+        let outcome = channel
+            .process_update(
+                &start_update(5_550_001, "NikkiKer", &issued.code),
+                &tx,
+                &mut None,
+            )
+            .await;
+
+        assert!(matches!(outcome, UpdateOutcome::Advanced));
+        assert!(
+            rx.try_recv().is_err(),
+            "the invite's /start never reaches the agent"
+        );
+        assert_eq!(
+            authority
+                .live_handle()
+                .read()
+                .channel_external_peers("telegram", "invite_opened"),
+            vec!["1789202166".to_string(), "5550001".to_string()],
+            "allowed by numeric ID, beside who could chat already"
+        );
+        let saved = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(saved.contains("5550001"), "the grant is saved: {saved}");
+        assert_eq!(
+            sent_texts(&server).await,
+            ["Hi! I&#39;m the family&#39;s assistant."],
+            "the invite's own greeting, sent as HTML"
+        );
+        assert_eq!(
+            crate::invites::status(&issued.id),
+            Some(crate::invites::InviteStatus::Joined {
+                channel: "telegram.invite_opened".into(),
+                joined: crate::invites::Joined {
+                    identity: "5550001".into(),
+                    username: Some("NikkiKer".into()),
+                    first_name: Some("Nikki".into()),
+                    last_name: Some("K".into()),
+                    already_allowed: false,
+                },
+            })
+        );
+
+        // A second account opening the same link is told it was used.
+        assert!(
+            channel
+                .redeem_invite(&start_update(5_550_002, "someone", &issued.code))
+                .await
+        );
+        assert!(
+            sent_texts(&server).await[1].contains("expired or was already used"),
+            "{:?}",
+            sent_texts(&server).await
+        );
+        assert!(
+            !authority
+                .live_handle()
+                .read()
+                .channel_external_peers("telegram", "invite_opened")
+                .contains(&"5550002".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn someone_already_allowed_who_opens_an_invite_is_greeted_and_nothing_is_written() {
+        let server = ok_telegram().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (channel, authority) =
+            invite_channel(&dir, "invite_known", &["5550003"], server.uri()).await;
+        let issued = crate::invites::issue(
+            "telegram",
+            "invite_known",
+            std::time::Duration::from_secs(600),
+            None,
+        );
+        assert!(
+            channel
+                .redeem_invite(&start_update(5_550_003, "known", &issued.code))
+                .await
+        );
+        assert_eq!(
+            sent_texts(&server).await,
+            ["✅ You can chat with this bot now."]
+        );
+        assert!(matches!(
+            crate::invites::status(&issued.id),
+            Some(crate::invites::InviteStatus::Joined { joined, .. }) if joined.already_allowed
+        ));
+        assert_eq!(
+            authority
+                .live_handle()
+                .read()
+                .channel_external_peers("telegram", "invite_known"),
+            vec!["5550003".to_string()]
+        );
+        assert!(
+            !channel
+                .redeem_invite(&start_update(5_550_003, "known", "some-other-start"))
+                .await,
+            "another /start parameter from someone allowed goes on to the agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn invites_are_redeemed_in_private_chats_only() {
+        let server = ok_telegram().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (channel, _authority) =
+            invite_channel(&dir, "invite_group", &["1789202166"], server.uri()).await;
+        let issued = crate::invites::issue(
+            "telegram",
+            "invite_group",
+            std::time::Duration::from_secs(600),
+            None,
+        );
+        let mut update = start_update(5_550_004, "grouped", &issued.code);
+        update["message"]["chat"] = serde_json::json!({"id": -100_123, "type": "supergroup"});
+        assert!(!channel.redeem_invite(&update).await);
+        assert!(
+            !channel
+                .redeem_invite(&start_update(5_550_005, "stranger", "not-an-invite"))
+                .await,
+            "a parameter that was never an invite gets the usual reply to strangers"
+        );
+        assert!(matches!(
+            crate::invites::status(&issued.id),
+            Some(crate::invites::InviteStatus::Waiting { .. })
+        ));
+        assert!(sent_texts(&server).await.is_empty());
+    }
 
     fn telegram_text_update(
         update_id: i64,

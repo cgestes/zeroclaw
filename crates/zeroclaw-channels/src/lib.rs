@@ -12,6 +12,7 @@ pub mod allowlist;
 // writer of an `external_peers` grant, including the CLI/API bind core and the
 // Telegram and LINE pairing paths, none of which are wechat/whatsapp-web.
 pub(crate) mod identity_persist;
+pub mod invites;
 pub mod listing;
 pub mod login_events;
 pub mod login_probe;

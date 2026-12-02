@@ -282,7 +282,7 @@ fn is_false(b: &bool) -> bool {
 // ── Error helpers ───────────────────────────────────────────────────
 
 /// Convert a `ConfigApiError` into an axum `Response` with the correct status.
-fn error_response(err: ConfigApiError) -> Response {
+pub(crate) fn error_response(err: ConfigApiError) -> Response {
     let status =
         StatusCode::from_u16(err.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, axum::Json(err)).into_response()
@@ -389,7 +389,7 @@ fn scoped_validate(
 /// Map a config-commit admission/allocate failure (generation closing,
 /// exhausted revision space) to the HTTP error surface. Refused before
 /// any disk state changed, so the message says exactly that.
-fn config_commit_admission_error(
+pub(crate) fn config_commit_admission_error(
     error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
 ) -> ConfigApiError {
     ConfigApiError::new(
@@ -3476,7 +3476,7 @@ fn build_etag_for(body: &serde_json::Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{GatewayRateLimiter, IdempotencyStore, nodes};
     use async_trait::async_trait;
@@ -3560,7 +3560,7 @@ mod tests {
         }
     }
 
-    fn test_state(config: zeroclaw_config::schema::Config) -> AppState {
+    pub(crate) fn test_state(config: zeroclaw_config::schema::Config) -> AppState {
         let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
         test_state_from_authority(&authority)
     }
@@ -6679,7 +6679,7 @@ mod tests {
         );
     }
 
-    fn config_with_telegram_alias(
+    pub(crate) fn config_with_telegram_alias(
         tmp: &tempfile::TempDir,
         alias: &str,
     ) -> zeroclaw_config::schema::Config {
