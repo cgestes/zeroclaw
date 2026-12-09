@@ -26,6 +26,7 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
 | Gateway config writes | Config API handlers through `persist_and_swap()` | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; shared with RPC in a supervised run; other daemon subsystems apply after reload |
 | Daemon reload | `/admin/reload`, RPC `config/reload`, or the in-process reload channel | Re-reads `config.toml` | Recreates daemon subsystems in the same PID |
+| Channel restart | `/admin/channels/restart` | Reads the published live config | Ends the channels (cancelling their turns in flight) and starts them again with each agent's current tools, MCP servers and system prompt; the gateway, cron and RPC sessions keep running |
 
 Do not hand-edit the generated config reference. If a field, enum, alias
 section, secret marker, or description is wrong there, fix the schema or the
