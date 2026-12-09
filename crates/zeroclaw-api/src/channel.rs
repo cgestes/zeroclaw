@@ -786,6 +786,58 @@ pub struct RoomCreationOptions {
     pub request_id: Option<i32>,
 }
 
+/// A person in a room, as the platform names them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPerson {
+    /// The platform's stable user ID.
+    pub id: String,
+    /// Display name, when the platform gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Handle without its sigil (Telegram's username), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bot: bool,
+}
+
+/// What a member may do in a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+/// A member of a room, with their role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMember {
+    #[serde(flatten)]
+    pub person: RoomPerson,
+    pub role: RoomRole,
+}
+
+/// The members of a room that a channel can name.
+///
+/// Some platforms don't let a bot list everyone (a Telegram bot sees a group's
+/// admins and can only ask about people it already knows), so `complete` says
+/// whether `members` is everyone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMembers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// How many members the platform counts, bots included, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_count: Option<u64>,
+    pub members: Vec<RoomMember>,
+    /// People the channel knows who were checked and are not in the room.
+    #[serde(default)]
+    pub not_members: Vec<RoomPerson>,
+    /// Whether `members` names every member of the room.
+    pub complete: bool,
+}
+
 impl SendMessage {
     /// Create a new message with content and recipient
     pub fn new(content: impl Into<String>, recipient: impl Into<String>) -> Self {
@@ -1731,6 +1783,11 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Invite a user to an existing platform room/conversation.
     async fn invite_user(&self, _room_id: &str, _user_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("channel does not support room invites")
+    }
+
+    /// The members of an existing room that this channel can name.
+    async fn room_members(&self, _room_id: &str) -> anyhow::Result<RoomMembers> {
+        anyhow::bail!("channel does not support listing room members")
     }
 
     /// Context this channel supplies about `room_id`, when the adapter can
