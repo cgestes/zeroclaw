@@ -18,17 +18,29 @@ static TOOL_DESCRIPTION: OnceLock<String> = OnceLock::new();
 enum ChannelRoomAction {
     CreateRoom,
     InviteUser,
+    ListMembers,
 }
 
 impl ChannelRoomAction {
     const CREATE_ROOM: &'static str = "create_room";
     const INVITE_USER: &'static str = "invite_user";
-    const SCHEMA_VALUES: &'static [&'static str] = &[Self::CREATE_ROOM, Self::INVITE_USER];
+    const LIST_MEMBERS: &'static str = "list_members";
+    const SCHEMA_VALUES: &'static [&'static str] =
+        &[Self::CREATE_ROOM, Self::INVITE_USER, Self::LIST_MEMBERS];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::CreateRoom => Self::CREATE_ROOM,
             Self::InviteUser => Self::INVITE_USER,
+            Self::ListMembers => Self::LIST_MEMBERS,
+        }
+    }
+
+    /// Listing members only reads; the others change the platform.
+    fn operation(self) -> ToolOperation {
+        match self {
+            Self::ListMembers => ToolOperation::Read,
+            Self::CreateRoom | Self::InviteUser => ToolOperation::Act,
         }
     }
 }
@@ -40,6 +52,7 @@ impl FromStr for ChannelRoomAction {
         match value.trim() {
             Self::CREATE_ROOM => Ok(Self::CreateRoom),
             Self::INVITE_USER => Ok(Self::InviteUser),
+            Self::LIST_MEMBERS => Ok(Self::ListMembers),
             other => {
                 let action = other.to_string();
                 anyhow::bail!(tool_msg_with_args(
@@ -131,9 +144,11 @@ impl Tool for ChannelRoomTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        let action = required_string(&args, "action")?;
+        let action = ChannelRoomAction::from_str(action)?;
         if let Err(error) = self
             .security
-            .enforce_tool_operation(ToolOperation::Act, "channel_room")
+            .enforce_tool_operation(action.operation(), "channel_room")
         {
             return Ok(ToolResult {
                 success: false,
@@ -145,8 +160,6 @@ impl Tool for ChannelRoomTool {
             });
         }
 
-        let action = required_string(&args, "action")?;
-        let action = ChannelRoomAction::from_str(action)?;
         let channel_name = required_string(&args, "channel")?;
         let channel = match self.lookup_channel(channel_name) {
             Ok(channel) => channel,
@@ -162,6 +175,7 @@ impl Tool for ChannelRoomTool {
         match action {
             ChannelRoomAction::CreateRoom => create_room(&args, channel_name, channel).await,
             ChannelRoomAction::InviteUser => invite_user(&args, channel_name, channel).await,
+            ChannelRoomAction::ListMembers => list_members(&args, channel_name, channel).await,
         }
     }
 }
@@ -244,6 +258,45 @@ async fn invite_user(
                 output: ToolOutput::default(),
                 error: Some(tool_msg_with_args(
                     "tool-channel-room-error-invite-failed",
+                    &[("err", &error)],
+                )),
+            })
+        }
+    }
+}
+
+async fn list_members(
+    args: &serde_json::Value,
+    channel_name: &str,
+    channel: Arc<dyn Channel>,
+) -> anyhow::Result<ToolResult> {
+    let room_id = required_string(args, "room_id")?;
+
+    match channel.room_members(room_id).await {
+        Ok(members) => {
+            let mut output = json!({
+                "action": ChannelRoomAction::ListMembers.as_str(),
+                "channel": channel_name,
+                "room_id": room_id,
+            });
+            if let (Some(output), serde_json::Value::Object(members)) =
+                (output.as_object_mut(), serde_json::to_value(members)?)
+            {
+                output.extend(members);
+            }
+            Ok(ToolResult {
+                success: true,
+                output: output.to_string().into(),
+                error: None,
+            })
+        }
+        Err(error) => {
+            let error = error.to_string();
+            Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(tool_msg_with_args(
+                    "tool-channel-room-error-members-failed",
                     &[("err", &error)],
                 )),
             })
@@ -361,7 +414,10 @@ mod tests {
     use parking_lot::RwLock;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zeroclaw_api::channel::{ChannelMessage, SendMessage};
+    use zeroclaw_api::channel::{
+        ChannelMessage, RoomMember, RoomMembers, RoomPerson, RoomRole, SendMessage,
+    };
+    use zeroclaw_config::autonomy::AutonomyLevel;
 
     struct MockChannel {
         created: AtomicUsize,
@@ -431,6 +487,28 @@ mod tests {
             self.invited.fetch_add(1, Ordering::SeqCst);
             *self.last_invite.lock() = Some((room_id.to_string(), user_id.to_string()));
             Ok(())
+        }
+
+        async fn room_members(&self, room_id: &str) -> anyhow::Result<RoomMembers> {
+            if room_id != "!room:example.org" {
+                anyhow::bail!("no such room");
+            }
+            let person = |id: &str, name: &str| RoomPerson {
+                id: id.into(),
+                name: Some(name.into()),
+                username: None,
+                bot: false,
+            };
+            Ok(RoomMembers {
+                title: Some("Car".into()),
+                member_count: Some(3),
+                members: vec![RoomMember {
+                    person: person("@nikki:example.org", "Nikki"),
+                    role: RoomRole::Member,
+                }],
+                not_members: vec![person("@sam:example.org", "Sam")],
+                complete: false,
+            })
         }
     }
 
@@ -531,6 +609,87 @@ mod tests {
             *mock.last_invite.lock(),
             Some(("!room:example.org".into(), "@alice:example.org".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn list_members_answers_who_is_in_the_room() {
+        let tool = make_tool_with_channels(vec![(
+            "matrix",
+            Arc::new(MockChannel::new()) as Arc<dyn Channel>,
+        )]);
+
+        let result = tool
+            .execute(json!({
+                "action": "list_members",
+                "channel": "matrix",
+                "room_id": "!room:example.org"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(
+            output,
+            json!({
+                "action": "list_members",
+                "channel": "matrix",
+                "room_id": "!room:example.org",
+                "title": "Car",
+                "member_count": 3,
+                "members": [{ "id": "@nikki:example.org", "name": "Nikki", "role": "member" }],
+                "not_members": [{ "id": "@sam:example.org", "name": "Sam" }],
+                "complete": false
+            })
+        );
+
+        let failed = tool
+            .execute(json!({
+                "action": "list_members",
+                "channel": "matrix",
+                "room_id": "!other:example.org"
+            }))
+            .await
+            .unwrap();
+        assert!(!failed.success);
+        assert!(failed.error.unwrap().contains("no such room"));
+    }
+
+    #[tokio::test]
+    async fn a_read_only_agent_may_list_members_but_not_change_rooms() {
+        let mock = Arc::new(MockChannel::new());
+        let handle = Arc::new(RwLock::new(HashMap::from([(
+            "matrix".to_string(),
+            mock.clone() as Arc<dyn Channel>,
+        )])));
+        let security = SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            ..SecurityPolicy::default()
+        };
+        let tool = ChannelRoomTool::new(Arc::new(security), handle);
+
+        let listed = tool
+            .execute(json!({
+                "action": "list_members",
+                "channel": "matrix",
+                "room_id": "!room:example.org"
+            }))
+            .await
+            .unwrap();
+        assert!(listed.success, "{:?}", listed.error);
+
+        let invited = tool
+            .execute(json!({
+                "action": "invite_user",
+                "channel": "matrix",
+                "room_id": "!room:example.org",
+                "user_id": "@alice:example.org"
+            }))
+            .await
+            .unwrap();
+        assert!(!invited.success);
+        assert!(invited.error.unwrap().contains("read-only"));
+        assert_eq!(mock.invited.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
