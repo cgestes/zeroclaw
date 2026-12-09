@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
     Channel, ChannelMessage, ChannelModelPickerRequest, ListenerHealth, ProgressEvent,
-    RoomCreationOptions, RoomVisibility, SendMessage,
+    RoomCreationOptions, RoomMember, RoomMembers, RoomPerson, RoomRole, RoomVisibility,
+    SendMessage,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
@@ -2262,6 +2263,9 @@ pub struct TelegramChannel {
     /// Forum topic names keyed by `chat_id:topic_id`. See
     /// [`TelegramChannel::forum_topic_name`] for how entries are learned.
     forum_topic_names: Mutex<std::collections::HashMap<String, ForumTopicName>>,
+    /// IDs of the people seen in the bot's groups, newest last. See
+    /// [`TelegramChannel::note_group_people`].
+    group_people_seen: Mutex<std::collections::VecDeque<i64>>,
     workspace_dir: Option<std::path::PathBuf>,
     ack_reactions: bool,
     tts_manager: Option<Arc<zeroclaw_providers::tts::TtsManager>>,
@@ -3907,6 +3911,7 @@ impl TelegramChannel {
             transcription_manager: None,
             voice_transcriptions: Mutex::new(std::collections::HashMap::new()),
             forum_topic_names: Mutex::new(std::collections::HashMap::new()),
+            group_people_seen: Mutex::new(std::collections::VecDeque::new()),
             workspace_dir: None,
             ack_reactions: true,
             tts_manager: None,
@@ -9142,6 +9147,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         // transient failure must abort this update's processing entirely
         // (not fall through to the next parser) so the offset stays put and
         // the next poll retries it.
+        self.note_group_people(update);
+
         if Box::pin(self.redeem_invite(update)).await {
             if uid.is_some() {
                 *transient_retry = None;
@@ -9716,6 +9723,204 @@ impl TelegramChannel {
             anyhow::bail!("Telegram {method} failed: {description}");
         }
         Ok(response_body)
+    }
+}
+
+/// The most people `room_members` asks Telegram about, one `getChatMember` each.
+const ROOM_MEMBER_CHECKS_MAX: usize = 50;
+/// `getChatMember` calls in flight at once, well under Telegram's limits.
+const ROOM_MEMBER_CHECKS_AT_ONCE: usize = 4;
+/// Upper bound on the people remembered from the bot's groups; the longest
+/// unseen go first.
+const GROUP_PEOPLE_SEEN_MAX: usize = 200;
+
+impl TelegramChannel {
+    /// Remember who the bot sees in its groups: who wrote, and who was added,
+    /// whether or not they may talk to the agent. A Telegram bot can't list a
+    /// group's members, but it can ask whether a person it knows by ID is in
+    /// any of its groups, so `room_members` asks about these. Only the IDs
+    /// are kept, in memory: whether someone is in a group is always asked of
+    /// Telegram.
+    fn note_group_people(&self, update: &serde_json::Value) {
+        let Some(message) = update
+            .get("message")
+            .filter(|message| Self::is_group_message(message))
+        else {
+            return;
+        };
+        let added = message
+            .get("new_chat_members")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten();
+        let mut seen = self.group_people_seen.lock();
+        for user in message.get("from").into_iter().chain(added) {
+            let is_bot = user
+                .get("is_bot")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let Some(id) = user
+                .get("id")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|id| *id > 0 && !is_bot)
+            else {
+                continue;
+            };
+            seen.retain(|known| *known != id);
+            if seen.len() >= GROUP_PEOPLE_SEEN_MAX {
+                seen.pop_front();
+            }
+            seen.push_back(id);
+        }
+    }
+
+    /// Whom `room_members` asks about: the allowed users known by numeric ID,
+    /// then the people seen in the bot's groups, most recent first.
+    fn people_to_check(&self) -> Vec<i64> {
+        let allowed: Vec<i64> = (self.peer_resolver)()
+            .iter()
+            .filter_map(|entry| zeroclaw_config::schema::peer_grant_identity(entry))
+            .filter_map(|identity| Self::normalize_identity(identity).parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .collect();
+        let seen: Vec<i64> = self
+            .group_people_seen
+            .lock()
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let mut people = Vec::new();
+        for id in allowed.into_iter().chain(seen) {
+            if !people.contains(&id) {
+                people.push(id);
+            }
+        }
+        people
+    }
+
+    /// A Telegram `User` as a person in a room.
+    fn room_person(user: &serde_json::Value) -> Option<RoomPerson> {
+        let id = user.get("id").and_then(serde_json::Value::as_i64)?;
+        let text = |key: &str| {
+            user.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        };
+        let name = [text("first_name"), text("last_name")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(RoomPerson {
+            id: id.to_string(),
+            name: (!name.is_empty()).then_some(name),
+            username: text("username").map(str::to_string),
+            bot: user
+                .get("is_bot")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    /// A `ChatMember`'s role, or `None` when they are not in the chat (they
+    /// left, were banned, or are restricted after leaving).
+    fn member_role(member: &serde_json::Value) -> Option<RoomRole> {
+        match member.get("status").and_then(serde_json::Value::as_str)? {
+            "creator" => Some(RoomRole::Owner),
+            "administrator" => Some(RoomRole::Admin),
+            "member" => Some(RoomRole::Member),
+            "restricted" => member
+                .get("is_member")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                .then_some(RoomRole::Member),
+            _ => None,
+        }
+    }
+
+    /// A group's members, as far as the bot can name them: its admins, and
+    /// each person the bot knows (see [`TelegramChannel::people_to_check`])
+    /// whom Telegram says is in it.
+    async fn group_members(&self, room_id: &str) -> anyhow::Result<RoomMembers> {
+        use futures_util::StreamExt;
+
+        // A forum topic's room is `chat:topic`; its members are the chat's.
+        let (chat, _) = Self::parse_reply_target(room_id.trim());
+        let chat_id = chat
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id < 0)
+            .ok_or_else(|| {
+                anyhow::Error::msg(format!(
+                    "Telegram room '{room_id}' is not a group's numeric chat ID"
+                ))
+            })?;
+        let body = serde_json::json!({ "chat_id": chat_id });
+        let chat = self.post_bot_api("getChat", &body).await?;
+        let title = chat
+            .pointer("/result/title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string);
+        let member_count = self
+            .post_bot_api("getChatMemberCount", &body)
+            .await?
+            .get("result")
+            .and_then(serde_json::Value::as_u64);
+        let admins = self.post_bot_api("getChatAdministrators", &body).await?;
+        let mut members: Vec<RoomMember> = admins
+            .get("result")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|member| {
+                Some(RoomMember {
+                    role: Self::member_role(member)?,
+                    person: Self::room_person(member.get("user")?)?,
+                })
+            })
+            .collect();
+
+        let checks: Vec<i64> = self
+            .people_to_check()
+            .into_iter()
+            .filter(|id| !members.iter().any(|m| m.person.id == id.to_string()))
+            .take(ROOM_MEMBER_CHECKS_MAX)
+            .collect();
+        // A person Telegram can't answer about stays unknown: `complete`
+        // then says the list may be short.
+        let answers: Vec<Option<serde_json::Value>> = futures_util::stream::iter(checks)
+            .map(|user_id| async move {
+                let body = serde_json::json!({ "chat_id": chat_id, "user_id": user_id });
+                let reply = self.post_bot_api("getChatMember", &body).await.ok()?;
+                reply.get("result").cloned()
+            })
+            .buffered(ROOM_MEMBER_CHECKS_AT_ONCE)
+            .collect()
+            .await;
+        let mut not_members = Vec::new();
+        for member in answers.into_iter().flatten() {
+            let Some(person) = member.get("user").and_then(Self::room_person) else {
+                continue;
+            };
+            match Self::member_role(&member) {
+                Some(role) => members.push(RoomMember { person, role }),
+                None => not_members.push(person),
+            }
+        }
+        let complete =
+            member_count.is_some_and(|count| usize::try_from(count) == Ok(members.len()));
+        Ok(RoomMembers {
+            title,
+            member_count,
+            members,
+            not_members,
+            complete,
+        })
     }
 }
 
@@ -10299,6 +10504,222 @@ mod forum_topic_tests {
     }
 }
 
+#[cfg(test)]
+mod room_member_tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const GROUP: i64 = -1_005_801_346_517;
+
+    fn channel(allowed: &[&str]) -> TelegramChannel {
+        let allowed: Vec<String> = allowed.iter().map(|entry| entry.to_string()).collect();
+        TelegramChannel::new(
+            "t".into(),
+            "telegram_test_alias",
+            Arc::new(move || allowed.clone()),
+            false,
+        )
+    }
+
+    fn message_in(chat: serde_json::Value, from: serde_json::Value) -> serde_json::Value {
+        json!({ "update_id": 1, "message": {
+            "message_id": 5, "from": from, "chat": chat, "text": "hi"
+        } })
+    }
+
+    fn group_message(from: serde_json::Value) -> serde_json::Value {
+        message_in(json!({ "id": GROUP, "type": "supergroup" }), from)
+    }
+
+    fn ok(result: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": result }))
+    }
+
+    async fn answer(server: &MockServer, api: &str, result: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path_regex(format!(r"/bot[^/]+/{api}$")))
+            .respond_with(ok(result))
+            .mount(server)
+            .await;
+    }
+
+    /// Telegram's answer about `user` in the group, asked `times` times.
+    async fn member(server: &MockServer, user: &serde_json::Value, status: &str, times: u64) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChatMember$"))
+            .and(body_partial_json(
+                json!({ "chat_id": GROUP, "user_id": user["id"] }),
+            ))
+            .respond_with(ok(json!({ "status": status, "user": user })))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_group_lists_its_admins_and_the_people_the_bot_knows() {
+        let server = MockServer::start().await;
+        let cedric =
+            json!({ "id": 1001, "is_bot": false, "first_name": "Cedric", "username": "cgestes" });
+        let bot =
+            json!({ "id": 9, "is_bot": true, "first_name": "Family", "username": "family_bot" });
+        let nikki = json!({ "id": 2002, "is_bot": false, "first_name": "Nikki", "last_name": "K" });
+        let sam = json!({ "id": 3003, "is_bot": false, "first_name": "Sam" });
+        answer(
+            &server,
+            "getChat",
+            json!({ "id": GROUP, "type": "supergroup", "title": " Car " }),
+        )
+        .await;
+        answer(&server, "getChatMemberCount", json!(3)).await;
+        answer(
+            &server,
+            "getChatAdministrators",
+            json!([
+                { "status": "creator", "user": cedric },
+                { "status": "administrator", "user": bot },
+            ]),
+        )
+        .await;
+        // An admin is named by the admin list, without asking again.
+        member(&server, &cedric, "creator", 0).await;
+        member(&server, &nikki, "member", 1).await;
+        member(&server, &sam, "left", 1).await;
+
+        // Cedric may talk to the bot. Nikki and Sam may not, but the bot saw
+        // them in its groups: Nikki wrote in this one, Sam joined another.
+        let ch = channel(&["1001", "@someone"]).with_mock_api_base(server.uri());
+        ch.note_group_people(&group_message(nikki.clone()));
+        ch.note_group_people(&json!({ "update_id": 2, "message": {
+            "message_id": 6,
+            "from": cedric,
+            "chat": { "id": -42, "type": "group" },
+            "new_chat_members": [sam, bot],
+        } }));
+
+        // A forum topic's room lists its group.
+        let members = ch.room_members(&format!("{GROUP}:2")).await.unwrap();
+        assert_eq!(members.title.as_deref(), Some("Car"));
+        assert_eq!(members.member_count, Some(3));
+        let named: Vec<(&str, RoomRole)> = members
+            .members
+            .iter()
+            .map(|m| (m.person.id.as_str(), m.role))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("1001", RoomRole::Owner),
+                ("9", RoomRole::Admin),
+                ("2002", RoomRole::Member)
+            ]
+        );
+        assert_eq!(
+            members.members[0].person.username.as_deref(),
+            Some("cgestes")
+        );
+        assert!(members.members[1].person.bot);
+        assert_eq!(members.members[2].person.name.as_deref(), Some("Nikki K"));
+        let absent: Vec<&str> = members.not_members.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(absent, ["3003"]);
+        assert!(members.complete, "every one of the 3 members is named");
+    }
+
+    #[tokio::test]
+    async fn a_member_the_bot_cannot_name_leaves_the_list_incomplete() {
+        let server = MockServer::start().await;
+        let cedric = json!({ "id": 1001, "is_bot": false, "first_name": "Cedric" });
+        answer(
+            &server,
+            "getChat",
+            json!({ "id": GROUP, "type": "supergroup" }),
+        )
+        .await;
+        answer(&server, "getChatMemberCount", json!(4)).await;
+        answer(
+            &server,
+            "getChatAdministrators",
+            json!([{ "status": "creator", "user": cedric }]),
+        )
+        .await;
+        let ch = channel(&["1001"]).with_mock_api_base(server.uri());
+
+        let members = ch.room_members(&GROUP.to_string()).await.unwrap();
+        assert_eq!(members.title, None);
+        assert_eq!(members.members.len(), 1);
+        assert!(!members.complete);
+    }
+
+    #[tokio::test]
+    async fn only_a_group_has_members_to_list() {
+        let ch = channel(&["1001"]);
+        for room in ["1001", "@family", "", "request:7", "-12x"] {
+            assert!(ch.room_members(room).await.is_err(), "{room:?}");
+        }
+    }
+
+    #[test]
+    fn a_restricted_person_is_a_member_only_while_in_the_chat() {
+        let role = |member: serde_json::Value| TelegramChannel::member_role(&member);
+        assert_eq!(
+            role(json!({ "status": "restricted", "is_member": true })),
+            Some(RoomRole::Member)
+        );
+        assert_eq!(
+            role(json!({ "status": "restricted", "is_member": false })),
+            None
+        );
+        assert_eq!(role(json!({ "status": "kicked" })), None);
+        assert_eq!(role(json!({ "status": "left" })), None);
+    }
+
+    #[test]
+    fn the_people_seen_come_from_groups_newest_first_and_bounded() {
+        // A deny and a wildcard name nobody to ask about.
+        let ch = channel(&["1001", "!2002", "*"]);
+        ch.note_group_people(&message_in(
+            json!({ "id": 4004, "type": "private" }),
+            json!({ "id": 4004 }),
+        ));
+        ch.note_group_people(&group_message(json!({ "id": 2002 })));
+        ch.note_group_people(&group_message(json!({ "id": 5005 })));
+        ch.note_group_people(&group_message(json!({ "id": 2002 })));
+        ch.note_group_people(&group_message(json!({ "id": 6006, "is_bot": true })));
+        assert_eq!(ch.people_to_check(), [1001, 2002, 5005]);
+
+        let max = i64::try_from(GROUP_PEOPLE_SEEN_MAX).unwrap();
+        for id in 0..max {
+            ch.note_group_people(&group_message(json!({ "id": 10_000 + id })));
+        }
+        let people = ch.people_to_check();
+        assert_eq!(people.len(), 1 + GROUP_PEOPLE_SEEN_MAX);
+        assert_eq!(people[..2], [1001, 10_000 + max - 1]);
+        assert!(!people.contains(&2002) && !people.contains(&5005));
+    }
+
+    #[tokio::test]
+    async fn the_bot_notes_who_writes_in_its_groups_even_unallowed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ok(json!({})))
+            .mount(&server)
+            .await;
+        let ch = channel(&["1001"]).with_mock_api_base(server.uri());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ChannelMessage>(4);
+        let mut transient_retry = None;
+
+        ch.process_update(
+            &group_message(json!({ "id": 2002, "is_bot": false, "first_name": "Nikki" })),
+            &tx,
+            &mut transient_retry,
+        )
+        .await;
+        assert_eq!(ch.people_to_check(), [1001, 2002]);
+    }
+}
+
 #[async_trait]
 impl Channel for TelegramChannel {
     fn name(&self) -> &str {
@@ -10331,6 +10752,12 @@ impl Channel for TelegramChannel {
             self.remember_forum_topic_name(format!("{chat}:{topic}"), name, true);
         }
         Ok(room_id)
+    }
+
+    /// Telegram doesn't let a bot list a group's members. This answers its
+    /// admins, and which of the people the bot knows are in it.
+    async fn room_members(&self, room_id: &str) -> anyhow::Result<RoomMembers> {
+        self.group_members(room_id).await
     }
 
     fn self_handle(&self) -> Option<String> {

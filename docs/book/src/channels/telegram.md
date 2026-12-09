@@ -295,6 +295,27 @@ running channel would read. For a valid alias it creates or updates
 `[peer_groups.telegram_<alias>]`, scopes the group to
 `telegram.<alias>`, and saves the identity idempotently.
 
+## See who is in a group
+
+The `channel_room` tool's `list_members` action, given a channel key and a
+group's chat ID as `room_id` (a forum topic's `chat:topic` names its group),
+answers the group's title, its member count, and the members the bot can
+name, each with a role (`owner`, `admin` or `member`).
+
+The Bot API has no way to list a group's members. A bot gets the group's
+admins, and can ask whether one person, known by numeric ID, is in it. So the
+bot also asks about everyone it knows: the users its peer groups allow by
+numeric ID, then the people it has seen in any of its groups since it
+started, whether they may talk to the agent or not (who wrote, and who was
+added). It asks about 50 people at most. People it asked about who are not in
+the group are listed under `not_members`. `complete` is true only when the
+members named match the member count. A username-only peer entry can't be
+asked about, and the people seen are kept in memory only, so a restart
+forgets them until they write again.
+
+Listing members only reads, so a read-only agent may do it. It needs the bot
+to be in the group.
+
 ## Restart and persistence behavior
 
 | Change | When the running channel sees it |
