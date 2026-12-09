@@ -2641,6 +2641,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
         .route("/admin/reload", post(handle_admin_reload))
+        .route("/admin/channels/restart", post(handle_admin_channels_restart))
         .route("/admin/sop/pending", get(api_sop::handle_sop_pending))
         .route("/admin/sop/logs", get(api_sop::handle_sop_logs))
         .route("/admin/sop/approve", post(api_sop::handle_sop_approve))
@@ -5799,15 +5800,70 @@ async fn preflight_reload(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-async fn handle_admin_reload(
+/// POST /admin/channels/restart — [`zeroclaw_runtime::daemon::ChannelRestart`]
+/// over HTTP: the channels end and start again from the live config, so a
+/// change to an agent's tools reaches them without a daemon reload. Gated
+/// like `/admin/reload`.
+async fn handle_admin_channels_restart(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    // Loopback (the CLI) is always allowed. A non-loopback caller is rejected
-    // unless the operator opted in via `gateway.allow_remote_admin`, and even
-    // then must pass pairing auth — which requires pairing to be enabled, so
-    // opting in without pairing is rejected rather than left unauthenticated.
+    check_admin_gate(
+        &state,
+        peer,
+        &headers,
+        "channel restart",
+        "/admin/channels/restart",
+    )?;
+    let Some(restart) = state
+        .reload_tx
+        .as_ref()
+        .and_then(zeroclaw_runtime::daemon::GatewayReloadControls::restart_channels)
+    else {
+        return Err(no_daemon_supervisor());
+    };
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(serde_json::json!({ "outcome": format!("{restart:?}") })),
+        "admin channel restart request received"
+    );
+    let (status, message) = match restart {
+        zeroclaw_runtime::daemon::ChannelRestart::Restarting => (
+            StatusCode::ACCEPTED,
+            "The channels are ending their turns and start again from the live config.",
+        ),
+        zeroclaw_runtime::daemon::ChannelRestart::NoChannels => {
+            (StatusCode::OK, "No channels run in this daemon.")
+        }
+        zeroclaw_runtime::daemon::ChannelRestart::Reloading => (
+            StatusCode::OK,
+            "The daemon is reloading, which starts the channels again.",
+        ),
+    };
+    Ok((
+        status,
+        Json(AdminResponse {
+            success: true,
+            message: message.to_string(),
+        }),
+    ))
+}
+
+/// Let a loopback caller (the CLI) through. A non-loopback caller is
+/// rejected unless the operator opted in via `gateway.allow_remote_admin`,
+/// and even then must pass pairing auth — which requires pairing to be
+/// enabled, so opting in without pairing is rejected rather than left
+/// unauthenticated. `what` names the action and `route` its path in the
+/// refusals.
+fn check_admin_gate(
+    state: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    what: &str,
+    route: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     let (allow_remote, trust_forwarded) = {
         let cfg = state.config.read();
         (
@@ -5819,42 +5875,49 @@ async fn handle_admin_reload(
     // raw config field, so the gate's `RequireAuth` decision can never
     // diverge from what `require_auth` will actually enforce.
     let require_pairing = state.pairing.require_pairing();
-    let is_local = request_is_local(Some(peer), &headers, trust_forwarded);
+    let is_local = request_is_local(Some(peer), headers, trust_forwarded);
     match admin_reload_gate(is_local, allow_remote, require_pairing) {
-        AdminReloadGate::Allow => {}
-        AdminReloadGate::RequireAuth => api::require_auth(&state, &headers)?,
-        AdminReloadGate::Forbidden => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "Remote admin reload is disabled. Call from localhost, \
-                              or set gateway.allow_remote_admin = true (with pairing \
-                              enabled, then pair) to allow authenticated remote reloads."
-                })),
-            ));
-        }
-        AdminReloadGate::ForbiddenNoPairing => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "Remote admin reload requires pairing. \
-                              gateway.allow_remote_admin is enabled but \
-                              gateway.require_pairing is off, so remote callers \
-                              cannot be authenticated. Enable require_pairing, or \
-                              call /admin/reload from localhost."
-                })),
-            ));
-        }
-    }
-
-    let Some(reload_tx) = state.reload_tx.clone() else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
+        AdminReloadGate::Allow => Ok(()),
+        AdminReloadGate::RequireAuth => api::require_auth(state, headers),
+        AdminReloadGate::Forbidden => Err((
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "no daemon supervisor — running as standalone gateway. \
-                          Restart the process to pick up config changes."
+                "error": format!("Remote admin {what} is disabled. Call from localhost, \
+                          or set gateway.allow_remote_admin = true (with pairing \
+                          enabled, then pair) to allow authenticated remote {what}s.")
             })),
-        ));
+        )),
+        AdminReloadGate::ForbiddenNoPairing => Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!("Remote admin {what} requires pairing. \
+                          gateway.allow_remote_admin is enabled but \
+                          gateway.require_pairing is off, so remote callers \
+                          cannot be authenticated. Enable require_pairing, or \
+                          call {route} from localhost.")
+            })),
+        )),
+    }
+}
+
+fn no_daemon_supervisor() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": "no daemon supervisor — running as standalone gateway. \
+                      Restart the process to pick up config changes."
+        })),
+    )
+}
+
+async fn handle_admin_reload(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    check_admin_gate(&state, peer, &headers, "reload", "/admin/reload")?;
+    let Some(reload_tx) = state.reload_tx.clone() else {
+        return Err(no_daemon_supervisor());
     };
 
     preflight_reload(&state).await.map_err(|detail| {
@@ -15696,6 +15759,57 @@ data: [DONE]\n\n";
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn admin_channel_restart_needs_a_daemon_and_a_local_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = admin_reload_state(&tmp, false, true, &[]);
+        let (status, _) = handle_admin_channels_restart(
+            State(state.clone()),
+            ConnectInfo(loopback_peer()),
+            HeaderMap::new(),
+        )
+        .await
+        .err()
+        .expect("a standalone gateway has no channels to restart");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        state.reload_tx = Some(
+            zeroclaw_runtime::daemon::GatewayReloadControls::with_channel_generation(
+                tokio::sync::watch::channel(false).0,
+                tokio::sync::watch::channel(false).0,
+                Arc::new(|| {}),
+            ),
+        );
+        let (status, _) = handle_admin_channels_restart(
+            State(state.clone()),
+            ConnectInfo(remote_peer()),
+            HeaderMap::new(),
+        )
+        .await
+        .err()
+        .expect("remote admin is off");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let reload = state.reload_tx.as_ref().unwrap().reload_tx.subscribe();
+        let resp = handle_admin_channels_restart(
+            State(state.clone()),
+            ConnectInfo(loopback_peer()),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "no channels run: nothing to do"
+        );
+        assert!(
+            !reload.has_changed().unwrap(),
+            "a channel restart never reloads the daemon"
+        );
     }
 
     #[tokio::test]

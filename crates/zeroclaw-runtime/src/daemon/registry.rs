@@ -60,6 +60,13 @@ impl GatewayReloadControls {
     pub fn prepare_channel_generation(&self) -> Option<super::PreparedChannelGenerationDrain> {
         self.channel_generation_control.as_ref()?.prepare()
     }
+
+    /// Restart the daemon's channels from the live config, leaving the rest
+    /// of the daemon running. `None` for a standalone gateway, which has no
+    /// channels to restart.
+    pub fn restart_channels(&self) -> Option<super::ChannelRestart> {
+        Some(self.channel_generation_control.as_ref()?.restart())
+    }
 }
 
 /// The daemon generation's one inbound-authentication state, handed to the

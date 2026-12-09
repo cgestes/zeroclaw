@@ -21,6 +21,18 @@ struct ChannelGenerationState {
     active: parking_lot::Mutex<Option<ChannelGenerationAttemptState>>,
 }
 
+/// What [`ChannelGenerationControl::restart`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRestart {
+    /// The running channels are ending; new ones start from the live config
+    /// once their turns in flight have finished.
+    Restarting,
+    /// No channels run in this daemon.
+    NoChannels,
+    /// The daemon is reloading, which starts the channels again anyway.
+    Reloading,
+}
+
 struct ChannelGenerationAttemptState {
     cancel: tokio_util::sync::CancellationToken,
     done: tokio::sync::oneshot::Receiver<()>,
@@ -103,6 +115,35 @@ impl ChannelGenerationControl {
             };
         }
         ChannelGenerationDrainWait { done: None }
+    }
+
+    /// End the running channels and start them again from the live config,
+    /// without reloading the daemon. Each channel agent's tools, MCP servers
+    /// and system prompt are built when its channels start, so this is how a
+    /// change to them reaches Telegram, Slack and the other channels. Their
+    /// turns in flight are cancelled; the gateway, cron and RPC sessions keep
+    /// running.
+    pub(crate) fn restart(&self) -> ChannelRestart {
+        let active = self.state.active.lock();
+        if self
+            .state
+            .retired
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return ChannelRestart::Reloading;
+        }
+        let Some(active) = active.as_ref() else {
+            return ChannelRestart::NoChannels;
+        };
+        // Cron delivery stops using the ending channels now; the next attempt
+        // publishes its own.
+        if let Some(clear) = &self.registry_clearer {
+            clear();
+        }
+        // Channels that already failed have nothing left to cancel: their
+        // supervisor starts them again from the live config.
+        active.cancel.cancel();
+        ChannelRestart::Restarting
     }
 
     #[cfg(test)]
@@ -961,17 +1002,29 @@ pub async fn run_with_authority(
                     let generation_control = generation_control.clone();
                     let live_config_authority = channels_live_config_authority.clone();
                     async move {
-                        let Some(attempt) = generation_control.begin_attempt(&cancel) else {
-                            // A retired generation must never retry the old
-                            // configuration. Wait for daemon shutdown/reload
-                            // so the generic supervisor cannot hot-loop.
-                            cancel.cancelled().await;
-                            return Ok(());
-                        };
-                        let attempt_cancel = attempt.cancel();
-                        let result = start(live_config_authority, attempt_cancel).await;
-                        drop(attempt);
-                        result
+                        loop {
+                            let Some(attempt) = generation_control.begin_attempt(&cancel) else {
+                                // A retired generation must never retry the old
+                                // configuration. Wait for daemon shutdown/reload
+                                // so the generic supervisor cannot hot-loop.
+                                cancel.cancelled().await;
+                                return Ok(());
+                            };
+                            let attempt_cancel = attempt.cancel();
+                            let result =
+                                start(live_config_authority.clone(), attempt_cancel.clone()).await;
+                            drop(attempt);
+                            // Ended by `restart` (or `retire`, whose next attempt
+                            // is refused above): start again from the live
+                            // config, without the failure backoff.
+                            if result.is_ok()
+                                && attempt_cancel.is_cancelled()
+                                && !cancel.is_cancelled()
+                            {
+                                continue;
+                            }
+                            return result;
+                        }
                     }
                 },
             ));
@@ -3663,6 +3716,116 @@ mod tests {
             .unwrap();
         assert_eq!(exit, DaemonExit::Reload);
         drop(ownership);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn restarted_channels_start_again_from_the_live_config_without_a_reload() {
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.gateway.port = 41_011;
+        // A restart must not wait out the backoff after a failed attempt.
+        config.reliability.channel_initial_backoff_secs = 60;
+        config.reliability.channel_max_backoff_secs = 60;
+        config.channels.webhook.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::WebhookConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+
+        let authority = crate::LiveConfigAuthority::new_owned(config).unwrap();
+        let publisher = authority.clone();
+        let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (controls_tx, controls_rx) = tokio::sync::oneshot::channel();
+        let controls_tx = std::sync::Arc::new(parking_lot::Mutex::new(Some(controls_tx)));
+
+        let mut registry = DaemonRegistry::new();
+        registry.register_channels(Box::new(move |authority, cancel| {
+            let attempt_tx = attempt_tx.clone();
+            Box::pin(async move {
+                attempt_tx
+                    .send(authority.snapshot_config().gateway.port)
+                    .unwrap();
+                cancel.cancelled().await;
+                Ok(())
+            })
+        }));
+        registry.register_gateway(Box::new(
+            move |_host, _port, _config, _authority, _events, controls, _tui, _pairing, _ready| {
+                let controls_tx = controls_tx.lock().take();
+                Box::pin(async move {
+                    if let Some(controls_tx) = controls_tx {
+                        let _ = controls_tx.send(controls.unwrap());
+                    }
+                    std::future::pending::<Result<()>>().await
+                })
+            },
+        ));
+
+        let daemon = zeroclaw_spawn::spawn!(run_with_authority(
+            authority,
+            "127.0.0.1".to_string(),
+            0,
+            registry,
+            false,
+            false,
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), attempt_rx.recv())
+                .await
+                .unwrap(),
+            Some(41_011)
+        );
+        let controls = tokio::time::timeout(Duration::from_secs(2), controls_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut updated = publisher.snapshot_config();
+        updated.gateway.port = 41_012;
+        publisher.publish_for_test(updated);
+        assert_eq!(
+            controls.restart_channels(),
+            Some(ChannelRestart::Restarting)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), attempt_rx.recv())
+                .await
+                .unwrap(),
+            Some(41_012),
+            "the restarted channels must read the config published since they started"
+        );
+
+        controls.reload_tx.send(true).unwrap();
+        let (exit, ownership) = tokio::time::timeout(Duration::from_secs(5), daemon)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit, DaemonExit::Reload, "only the channels restarted");
+        drop(ownership);
+    }
+
+    #[test]
+    fn a_channel_restart_cancels_only_the_running_channels() {
+        let daemon_cancel = tokio_util::sync::CancellationToken::new();
+        let control = ChannelGenerationControl::new(Some(std::sync::Arc::new(|| {})));
+        assert_eq!(control.restart(), ChannelRestart::NoChannels);
+
+        let attempt = control.begin_attempt(&daemon_cancel).unwrap();
+        let attempt_cancel = attempt.cancel();
+        assert_eq!(control.restart(), ChannelRestart::Restarting);
+        assert!(attempt_cancel.is_cancelled());
+        assert!(!daemon_cancel.is_cancelled(), "only the channels end");
+        assert!(!control.is_retired());
+        drop(attempt);
+
+        let _attempt = control.begin_attempt(&daemon_cancel).unwrap();
+        let _ = control.prepare().unwrap().begin();
+        assert_eq!(control.restart(), ChannelRestart::Reloading);
     }
 
     fn test_config(tmp: &TempDir) -> Config {
