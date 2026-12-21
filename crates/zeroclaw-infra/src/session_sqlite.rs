@@ -1,7 +1,8 @@
 //! SQLite-backed session persistence with FTS5 search.
 
 use crate::session_backend::{
-    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
+    CHAT_POST_RETENTION_DAYS, ChatPost, ChatRef, SessionBackend, SessionContext, SessionMetadata,
+    SessionQuery, SessionState,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
@@ -163,6 +164,22 @@ impl SqliteSessionBackend {
                 source_len   INTEGER NOT NULL,
                 imported_at  TEXT NOT NULL
              );
+
+             CREATE TABLE IF NOT EXISTS chat_posts (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel   TEXT NOT NULL,
+                target    TEXT NOT NULL,
+                thread_id TEXT,
+                content   TEXT NOT NULL,
+                posted_at TEXT NOT NULL,
+                sent_in   TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS chat_post_reads (
+                post_id INTEGER NOT NULL,
+                reader  TEXT NOT NULL,
+                PRIMARY KEY (post_id, reader)
+             ) WITHOUT ROWID;
 
              CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
                 session_key, content, content=sessions, content_rowid=id
@@ -1267,6 +1284,111 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         rows.filter_map(|r| r.ok()).collect()
+    }
+
+    fn record_chat_post(
+        &self,
+        chat: ChatRef<'_>,
+        content: &str,
+        sent_in: Option<&str>,
+    ) -> std::io::Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now();
+        conn.execute(
+            "INSERT INTO chat_posts (channel, target, thread_id, content, posted_at, sent_in)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                chat.channel.to_ascii_lowercase(),
+                chat.target,
+                chat.thread_id,
+                content,
+                now.to_rfc3339(),
+                sent_in
+            ],
+        )
+        .map_err(std::io::Error::other)?;
+        conn.execute(
+            "DELETE FROM chat_posts WHERE posted_at < ?1",
+            params![(now - Duration::days(CHAT_POST_RETENTION_DAYS)).to_rfc3339()],
+        )
+        .map_err(std::io::Error::other)?;
+        conn.execute(
+            "DELETE FROM chat_post_reads WHERE post_id NOT IN (SELECT id FROM chat_posts)",
+            [],
+        )
+        .map(|_| ())
+        .map_err(std::io::Error::other)
+    }
+
+    fn unseen_chat_posts(
+        &self,
+        reader: &str,
+        chat: ChatRef<'_>,
+        topics: bool,
+    ) -> std::io::Result<Vec<ChatPost>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, target, content, posted_at, sent_in FROM chat_posts
+                 WHERE channel = ?1
+                   AND (target = ?2
+                        OR (?3 AND substr(target, 1, length(?2) + 1) = ?2 || ':'))
+                   AND (thread_id IS NULL OR thread_id = ?4)
+                   AND posted_at >= ?5
+                   AND NOT EXISTS (SELECT 1 FROM chat_post_reads
+                                   WHERE post_id = id AND reader = ?6)
+                 ORDER BY id",
+            )
+            .map_err(std::io::Error::other)?;
+        let oldest = (Utc::now() - Duration::days(CHAT_POST_RETENTION_DAYS)).to_rfc3339();
+        let rows = stmt
+            .query_map(
+                params![
+                    chat.channel.to_ascii_lowercase(),
+                    chat.target,
+                    topics,
+                    chat.thread_id,
+                    oldest,
+                    reader
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(std::io::Error::other)?;
+        rows.map(|row| {
+            let (id, target, content, posted_at, sent_in) = row.map_err(std::io::Error::other)?;
+            let posted_at = DateTime::parse_from_rfc3339(&posted_at)
+                .map_err(std::io::Error::other)?
+                .with_timezone(&Utc);
+            Ok(ChatPost {
+                id,
+                target,
+                content,
+                posted_at,
+                sent_in,
+            })
+        })
+        .collect()
+    }
+
+    fn mark_chat_posts_seen(&self, reader: &str, posts: &[i64]) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(std::io::Error::other)?;
+        for post in posts {
+            tx.execute(
+                "INSERT OR IGNORE INTO chat_post_reads (post_id, reader) VALUES (?1, ?2)",
+                params![post, reader],
+            )
+            .map_err(std::io::Error::other)?;
+        }
+        tx.commit().map_err(std::io::Error::other)
     }
 
     fn cleanup_stale(&self, ttl_hours: u32) -> std::io::Result<usize> {
@@ -3948,5 +4070,131 @@ mod tests {
             backend.get_session_trim_breadcrumb("s1").unwrap(),
             Some(false)
         );
+    }
+
+    const DM: ChatRef<'static> = ChatRef {
+        channel: "telegram.work",
+        target: "42",
+        thread_id: None,
+    };
+
+    fn post_texts(
+        backend: &SqliteSessionBackend,
+        reader: &str,
+        chat: ChatRef<'_>,
+        topics: bool,
+    ) -> Vec<String> {
+        backend
+            .unseen_chat_posts(reader, chat, topics)
+            .unwrap()
+            .into_iter()
+            .map(|post| post.content)
+            .collect()
+    }
+
+    #[test]
+    fn each_reader_sees_a_chat_post_once() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .record_chat_post(
+                ChatRef {
+                    channel: "Telegram.Work",
+                    ..DM
+                },
+                "first",
+                None,
+            )
+            .unwrap();
+        backend.record_chat_post(DM, "second", None).unwrap();
+
+        // Two people in one chat each catch up, whenever they write.
+        assert_eq!(
+            post_texts(&backend, "alice", DM, false),
+            ["first", "second"]
+        );
+        backend.mark_chat_posts_seen("alice", &[1, 2]).unwrap();
+        assert!(post_texts(&backend, "alice", DM, false).is_empty());
+        assert_eq!(post_texts(&backend, "bob", DM, false), ["first", "second"]);
+
+        // Nor after a restart.
+        drop(backend);
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert!(post_texts(&backend, "alice", DM, false).is_empty());
+        backend.record_chat_post(DM, "third", None).unwrap();
+        assert_eq!(post_texts(&backend, "alice", DM, false), ["third"]);
+    }
+
+    #[test]
+    fn a_chat_post_reaches_only_its_own_chat() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let chat = |target| ChatRef { target, ..DM };
+        backend
+            .record_chat_post(chat("-100:15"), "topic", None)
+            .unwrap();
+        backend
+            .record_chat_post(chat("-1001"), "other", None)
+            .unwrap();
+        backend
+            .record_chat_post(
+                ChatRef {
+                    channel: "telegram.home",
+                    ..chat("-100")
+                },
+                "other bot",
+                None,
+            )
+            .unwrap();
+        backend
+            .record_chat_post(
+                ChatRef {
+                    thread_id: Some("t1"),
+                    ..chat("hook")
+                },
+                "threaded",
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(post_texts(&backend, "s", chat("-100:15"), true), ["topic"]);
+        assert_eq!(post_texts(&backend, "s", chat("-100"), true), ["topic"]);
+        assert!(post_texts(&backend, "s", chat("-100"), false).is_empty());
+        assert!(post_texts(&backend, "s", chat("-100:2"), true).is_empty());
+
+        assert!(post_texts(&backend, "s", chat("hook"), false).is_empty());
+        let threaded = ChatRef {
+            thread_id: Some("t1"),
+            ..chat("hook")
+        };
+        assert_eq!(post_texts(&backend, "s", threaded, false), ["threaded"]);
+    }
+
+    #[test]
+    fn old_chat_posts_are_neither_shown_nor_kept() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.record_chat_post(DM, "last month", None).unwrap();
+        backend.mark_chat_posts_seen("alice", &[1]).unwrap();
+        backend
+            .conn
+            .lock()
+            .execute(
+                "UPDATE chat_posts SET posted_at = ?1",
+                params![(Utc::now() - Duration::days(30)).to_rfc3339()],
+            )
+            .unwrap();
+        assert!(post_texts(&backend, "bob", DM, false).is_empty());
+
+        backend.record_chat_post(DM, "today", None).unwrap();
+        let count = |table: &str| -> i64 {
+            backend
+                .conn
+                .lock()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((count("chat_posts"), count("chat_post_reads")), (1, 0));
+        assert_eq!(post_texts(&backend, "alice", DM, false), ["today"]);
     }
 }

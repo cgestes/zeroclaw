@@ -69,6 +69,36 @@ pub struct TimestampedMessage {
     pub created_at: Option<DateTime<Utc>>,
 }
 
+/// A chat as the messages written there name it, whoever writes.
+#[derive(Debug, Clone, Copy)]
+pub struct ChatRef<'a> {
+    /// `<type>.<alias>` ChannelRef (`telegram.work`), in any case.
+    pub channel: &'a str,
+    /// A message's reply target there: a Telegram `chat` or `chat:topic`, a
+    /// Slack channel id, ...
+    pub target: &'a str,
+    /// The thread inside `target`, on channels with a session for each
+    /// (Slack).
+    pub thread_id: Option<&'a str>,
+}
+
+/// A message an agent posted to a chat from outside that chat's own turns: a
+/// scheduled job's announcement, a heartbeat, a message sent from another
+/// conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPost {
+    pub id: i64,
+    /// The [`ChatRef::target`] it was sent to.
+    pub target: String,
+    pub content: String,
+    pub posted_at: DateTime<Utc>,
+    /// The session whose turn sent it, if one did.
+    pub sent_in: Option<String>,
+}
+
+/// How long a [`ChatPost`] is kept for readers who haven't seen it.
+pub const CHAT_POST_RETENTION_DAYS: i64 = 7;
+
 /// A caller-owned, synchronous authority hold. Storage knows no runtime policy.
 pub trait SessionEffectGuard {}
 impl<T> SessionEffectGuard for T {}
@@ -353,6 +383,40 @@ pub trait SessionBackend: Send + Sync {
         _session_key: &str,
         _context: SessionContext<'_>,
     ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Keep a message an agent posted to `chat` from outside the chat's own
+    /// turns, so the sessions there can catch up on it. This is the record of
+    /// what the chat was sent; no session holds it until it reads it with
+    /// [`unseen_chat_posts`](Self::unseen_chat_posts). `sent_in` is the
+    /// session whose turn sent it, if one did. No-op for backends that don't
+    /// keep posts (JSONL).
+    fn record_chat_post(
+        &self,
+        _chat: ChatRef<'_>,
+        _content: &str,
+        _sent_in: Option<&str>,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// The posts to `chat` that `reader` hasn't been marked as having seen,
+    /// oldest first, none older than [`CHAT_POST_RETENTION_DAYS`]. With
+    /// `topics`, a chat's main room also gets the posts to its topics
+    /// (`<target>:<topic>`).
+    fn unseen_chat_posts(
+        &self,
+        _reader: &str,
+        _chat: ChatRef<'_>,
+        _topics: bool,
+    ) -> std::io::Result<Vec<ChatPost>> {
+        Ok(Vec::new())
+    }
+
+    /// Record that `reader` has seen these posts. A reader is not a session:
+    /// clearing or deleting one must not bring old posts back into the next.
+    fn mark_chat_posts_seen(&self, _reader: &str, _posts: &[i64]) -> std::io::Result<()> {
         Ok(())
     }
 

@@ -4,6 +4,7 @@
 pub mod acp_embedded;
 #[cfg(feature = "channel-acp-server")]
 pub mod acp_server;
+mod chat_posts;
 pub mod consolidation;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
@@ -9420,6 +9421,7 @@ fn stamp_session_routing_context(
 }
 
 fn record_passive_context(ctx: &ChannelRuntimeContext, msg: &ChannelMessage, history_key: &str) {
+    chat_posts::catch_up(ctx, history_key, msg);
     let timestamped_content =
         timestamped_channel_user_history_content(msg, WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL);
     append_sender_turn(ctx, history_key, ChatMessage::user(&timestamped_content));
@@ -9940,6 +9942,10 @@ async fn process_channel_message_body(
             .peek(&history_key)
             .is_some_and(|turns| !turns.is_empty())
     };
+
+    // What a scheduled job posted here since this session's last turn is what
+    // this message may be answering.
+    chat_posts::catch_up(ctx.as_ref(), &history_key, &msg);
 
     // Preserve the dated user turn verbatim before the LLM call so interrupted
     // requests keep the same temporal context as CLI turns. History stores the
@@ -18302,14 +18308,33 @@ pub async fn deliver_announcement(
     thread_id: Option<String>,
     output: &str,
 ) -> anyhow::Result<()> {
-    use zeroclaw_api::channel::SendMessage;
-
     let safe_output = redact_channel_outbound_leaks(
         output,
         &config.security.leak_detection,
         outbound_content_format_for_channel(config, channel),
     );
     let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
+
+    send_announcement(
+        config,
+        channel,
+        target,
+        thread_id.clone(),
+        safe_output.clone(),
+    )
+    .await?;
+    chat_posts::record(config, channel, target, thread_id, safe_output).await;
+    Ok(())
+}
+
+async fn send_announcement(
+    config: &zeroclaw_config::schema::Config,
+    channel: &str,
+    target: &str,
+    thread_id: Option<String>,
+    safe_output: String,
+) -> anyhow::Result<()> {
+    use zeroclaw_api::channel::SendMessage;
 
     let make_msg = |s: &str| SendMessage::new(s, target).in_thread(thread_id.clone());
 
@@ -20693,6 +20718,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(feature = "channel-telegram")]
+    mod chat_post_replies;
     mod max_iteration_history;
 
     #[test]
@@ -57504,6 +57531,8 @@ This is an example JSON object for profile settings."#;
                 enabled: true,
             },
         );
+        // Don't record the announcement in the default data folder.
+        announce_config.channels.session_persistence = false;
         deliver_announcement(
             &announce_config,
             "plugin.libera",
