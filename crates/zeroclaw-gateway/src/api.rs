@@ -2064,6 +2064,7 @@ pub async fn handle_api_sessions_list(
                 "message_count": meta.message_count,
                 "agent_alias": agent_alias,
                 "channel_id": meta.channel_id,
+                "room_id": meta.room_id,
             });
             if let Some(name) = meta.name {
                 entry["name"] = serde_json::Value::String(name);
@@ -4457,6 +4458,35 @@ pub(crate) mod tests {
         let mut state = test_state(config);
         state.session_backend = Some(backend);
         state
+    }
+
+    #[tokio::test]
+    async fn sessions_list_says_which_room_each_session_is_in() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = zeroclaw_infra::make_session_backend(tmp.path(), "sqlite").unwrap();
+        let key = "telegram_work_-100_15";
+        backend
+            .append(key, &zeroclaw_providers::ChatMessage::user("hi"))
+            .unwrap();
+        backend
+            .set_session_context(
+                key,
+                zeroclaw_infra::session_backend::SessionContext {
+                    channel_id: Some("telegram.work"),
+                    room_id: Some("15"),
+                    sender_id: Some("alice"),
+                },
+            )
+            .unwrap();
+        let state =
+            test_state_with_session_backend(zeroclaw_config::schema::Config::default(), backend);
+
+        let response = handle_api_sessions_list(State(state), HeaderMap::new())
+            .await
+            .into_response();
+        let json = response_json(response).await;
+        assert_eq!(json["sessions"][0]["session_key"], key);
+        assert_eq!(json["sessions"][0]["room_id"], "15");
     }
 
     #[tokio::test]
