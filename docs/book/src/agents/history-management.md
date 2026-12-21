@@ -375,3 +375,38 @@ of those five `context_compression` fields, and for `summary_provider`, that a
 profile sets to a non-default value. Enabling summary compaction does not
 produce it. The warning is logged when the config loads and returned to
 dashboard callers. The two `history_pruning` settings above produce no warning.
+
+## Messages posted from outside a conversation
+
+A cron job's announcement, a heartbeat's delivery and a message sent from
+another conversation with `send_message_to_peer` reach a chat without passing
+through any session there. So that a reply to one ("done", "tomorrow") makes
+sense, each delivered message is recorded with the sessions, as it was sent.
+The next message in that chat brings the ones its writer hasn't caught up on
+into the session's history, ahead of itself:
+
+- a user turn, `[Posted to this chat at <time>: you sent the next message
+  from a scheduled job or another conversation. ...]`;
+- the message, as the agent's own turn.
+
+What to know:
+
+- It happens when someone writes, not on delivery, even when the bot only
+  overhears it (`passive_group_context`). In a group where each sender has
+  their own session, each person's catches up, including one that did not
+  exist yet.
+- A message brings in the last 5 at most, none older than 7 days and none
+  sent after it was received. Each is brought in once: `/new` or deleting the
+  session does not bring them back, but the first message after `/new` still
+  brings in what nobody had answered.
+- On Slack, someone's messages in a channel catch up once, whichever thread
+  they are in. A reply in the thread of a post reads it from the thread.
+- A message reaches only the chat it was sent to, through the same channel
+  alias. The job must name the chat by the id its messages carry (a Slack
+  channel's id, not its name; a WhatsApp JID, not a phone number). On
+  Telegram, a group's main room also gets what was sent to its topics,
+  because people often answer there.
+- A message the platform refused, a `NO_REPLY` and what `send_via` sends are
+  not recorded. A session never gets back what its own turn sent.
+- It needs `channels.session_persistence` and the `sqlite` session backend
+  (both on by default). The `jsonl` backend keeps no such record.
