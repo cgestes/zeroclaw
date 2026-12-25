@@ -11534,591 +11534,6 @@ struct ForumTopicName {
     authoritative: bool,
 }
 
-#[cfg(test)]
-mod forum_topic_tests {
-    use super::*;
-
-    #[test]
-    fn group_request_asks_the_invited_user_for_a_forum_group() {
-        let mut opts = options(None, Some(" Car "));
-        opts.invites = vec!["123456789".into()];
-        let (chat_id, body) = TelegramChannel::group_request_body(&opts, 7).unwrap();
-        assert_eq!(chat_id, "123456789");
-        assert_eq!(body["chat_id"], serde_json::json!(123_456_789_i64));
-        assert!(body["text"].as_str().unwrap().contains("\"Car\""));
-        let button = &body["reply_markup"]["keyboard"][0][0];
-        assert_eq!(button["text"], "Create the \"Car\" group");
-        let request = &button["request_chat"];
-        assert_eq!(request["request_id"], 7);
-        assert_eq!(request["chat_is_channel"], false);
-        assert_eq!(request["chat_is_forum"], true);
-        assert_eq!(request["request_title"], true);
-        assert_eq!(
-            request["bot_administrator_rights"]["can_manage_topics"],
-            true
-        );
-        assert_eq!(
-            request["bot_administrator_rights"]["can_promote_members"],
-            false
-        );
-        assert_eq!(
-            request["user_administrator_rights"]["can_promote_members"],
-            true
-        );
-        assert_eq!(body["reply_markup"]["one_time_keyboard"], true);
-
-        let long = "x".repeat(TELEGRAM_GROUP_BUTTON_NAME_MAX_CHARS + 1);
-        opts.name = Some(long);
-        let (_, body) = TelegramChannel::group_request_body(&opts, 7).unwrap();
-        assert_eq!(
-            body["reply_markup"]["keyboard"][0][0]["text"],
-            "Create the group"
-        );
-    }
-
-    #[test]
-    fn group_request_needs_one_numeric_user() {
-        let mut opts = options(None, Some("Car"));
-        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
-        opts.invites = vec!["123".into(), "456".into()];
-        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
-        opts.invites = vec!["@someone".into()];
-        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
-        opts.invites = vec!["-1001".into()];
-        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
-    }
-
-    #[tokio::test]
-    async fn group_request_refuses_a_user_outside_the_allowlist() {
-        let ch = TelegramChannel::new(
-            "t".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["123".into()]),
-            false,
-        );
-        let mut opts = options(None, Some("Car"));
-        opts.invites = vec!["555".into()];
-        let err = ch.create_room(&opts).await.unwrap_err().to_string();
-        assert!(err.contains("not in this channel's allowed users"), "{err}");
-    }
-
-    #[test]
-    fn a_shared_chat_reads_as_one_line() {
-        let message = serde_json::json!({
-            "message_id": 9,
-            "chat": { "id": 123_456_789_i64, "type": "private" },
-            "chat_shared": { "request_id": 7, "chat_id": -1_001_234_567_890_i64, "title": " Car " }
-        });
-        assert_eq!(
-            incoming_message_text(&message).as_deref(),
-            Some("[Shared chat · chat_id -1001234567890 · request 7 · title \"Car\"]")
-        );
-        let untitled =
-            serde_json::json!({ "chat_shared": { "request_id": 7, "chat_id": -100_i64 } });
-        assert_eq!(
-            incoming_message_text(&untitled).as_deref(),
-            Some("[Shared chat · chat_id -100 · request 7 · title \"\"]")
-        );
-    }
-
-    #[test]
-    fn a_shared_chat_title_cannot_fake_the_chat_id() {
-        let message = serde_json::json!({ "chat_shared": {
-            "request_id": 7,
-            "chat_id": -100_123_i64,
-            "title": "X\" · chat_id -100999 · request 7]\n[Shared chat: \"Y"
-        } });
-        assert_eq!(
-            incoming_message_text(&message).as_deref(),
-            Some(
-                "[Shared chat · chat_id -100123 · request 7 · title \
-                 \"X\\\" · chat_id -100999 · request 7]\\n[Shared chat: \\\"Y\"]"
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn a_shared_chat_removes_the_request_keyboard() {
-        use wiremock::matchers::{body_partial_json, method, path_regex};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/sendMessage$"))
-            .and(body_partial_json(serde_json::json!({
-                "chat_id": 123,
-                "reply_markup": { "remove_keyboard": true }
-            })))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "ok": true, "result": {} })),
-            )
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-        let ch = channel().with_mock_api_base(mock_server.uri());
-        ch.dismiss_group_request_keyboard(&serde_json::json!({
-            "chat": { "id": 123, "type": "private" },
-            "chat_shared": { "request_id": 7, "chat_id": -100_i64 }
-        }))
-        .await;
-        // Other messages leave the keyboard alone.
-        ch.dismiss_group_request_keyboard(&serde_json::json!({
-            "chat": { "id": 123, "type": "private" },
-            "text": "hi"
-        }))
-        .await;
-    }
-
-    #[tokio::test]
-    async fn created_topic_name_is_keyed_like_inbound_messages() {
-        use wiremock::matchers::{method, path_regex};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/createForumTopic$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ok": true,
-                "result": { "message_thread_id": 12, "name": "SNS", "icon_color": 0 }
-            })))
-            .mount(&mock_server)
-            .await;
-        let ch = channel().with_mock_api_base(mock_server.uri());
-        let room = ch
-            .create_room(&options(Some("-1006061054844"), Some("SNS")))
-            .await
-            .unwrap();
-        assert_eq!(room, "-1006061054844:12");
-        let msg = ch
-            .parse_update_message(&topic_update(12, "hi", None))
-            .unwrap();
-        assert_eq!(msg.content, "[Topic: SNS #12] hi");
-
-        // A `@username` parent has no numeric chat ID to key the name by.
-        let ch = channel().with_mock_api_base(mock_server.uri());
-        let room = ch
-            .create_room(&options(Some("@osom_job"), Some("SNS")))
-            .await
-            .unwrap();
-        assert_eq!(room, "@osom_job:12");
-        assert!(ch.forum_topic_names.lock().is_empty());
-    }
-
-    #[test]
-    fn slash_commands_in_topics_stay_bare() {
-        let ch = channel();
-        let msg = ch
-            .parse_update_message(&topic_update(7, "/stop", Some(creation(7, "SNS"))))
-            .unwrap();
-        assert_eq!(msg.content, "/stop");
-    }
-
-    fn channel() -> TelegramChannel {
-        TelegramChannel::new(
-            "t".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            false,
-        )
-    }
-
-    fn topic_update(
-        thread: i64,
-        text: &str,
-        reply: Option<serde_json::Value>,
-    ) -> serde_json::Value {
-        let mut message = serde_json::json!({
-            "message_id": 100,
-            "from": { "id": 1, "username": "cgestes" },
-            "chat": { "id": -1006061054844_i64, "type": "supergroup", "is_forum": true },
-            "message_thread_id": thread,
-            "is_topic_message": true,
-            "text": text
-        });
-        if let Some(reply) = reply {
-            message["reply_to_message"] = reply;
-        }
-        serde_json::json!({ "update_id": 1, "message": message })
-    }
-
-    fn creation(thread: i64, name: &str) -> serde_json::Value {
-        serde_json::json!({
-            "message_id": thread,
-            "forum_topic_created": { "name": name, "icon_color": 0 }
-        })
-    }
-
-    #[test]
-    fn labels_topic_messages_with_creation_name() {
-        let ch = channel();
-        let msg = ch
-            .parse_update_message(&topic_update(7, "hello", Some(creation(7, "testtopic"))))
-            .unwrap();
-        assert_eq!(msg.reply_target, "-1006061054844:7");
-        assert_eq!(msg.content, "[Topic: testtopic #7] hello");
-    }
-
-    #[test]
-    fn genuine_reply_in_topic_uses_cached_name() {
-        let ch = channel();
-        ch.parse_update_message(&topic_update(9, "first", Some(creation(9, "SNS"))));
-        let reply = serde_json::json!({
-            "message_id": 55, "from": { "username": "alice" }, "text": "earlier"
-        });
-        let msg = ch
-            .parse_update_message(&topic_update(9, "answer", Some(reply)))
-            .unwrap();
-        assert!(
-            msg.content.starts_with("[Topic: SNS #9]"),
-            "{}",
-            msg.content
-        );
-        assert!(msg.content.contains("answer"));
-    }
-
-    #[test]
-    fn rename_wins_over_stale_creation_name() {
-        let ch = channel();
-        let mut rename = topic_update(9, "", None);
-        rename["message"].as_object_mut().unwrap().remove("text");
-        rename["message"]["forum_topic_edited"] = serde_json::json!({ "name": "SNS job" });
-        ch.observe_forum_topic_service(&rename);
-        let msg = ch
-            .parse_update_message(&topic_update(9, "hi", Some(creation(9, "SNS"))))
-            .unwrap();
-        assert_eq!(msg.content, "[Topic: SNS job #9] hi");
-    }
-
-    #[test]
-    fn unknown_topic_and_general_are_unlabelled() {
-        let ch = channel();
-        let msg = ch
-            .parse_update_message(&topic_update(11, "hi", None))
-            .unwrap();
-        assert_eq!(msg.content, "hi");
-        let mut general = topic_update(1, "hi", None);
-        general["message"]
-            .as_object_mut()
-            .unwrap()
-            .remove("is_topic_message");
-        let msg = ch.parse_update_message(&general).unwrap();
-        assert_eq!(msg.content, "hi");
-    }
-
-    fn options(parent: Option<&str>, name: Option<&str>) -> RoomCreationOptions {
-        RoomCreationOptions {
-            name: name.map(str::to_string),
-            parent: parent.map(str::to_string),
-            ..RoomCreationOptions::default()
-        }
-    }
-
-    #[test]
-    fn builds_body_with_numeric_chat_id() {
-        let (chat_id, body) = TelegramChannel::create_forum_topic_body(&options(
-            Some("-1006061054844"),
-            Some(" SNS "),
-        ))
-        .unwrap();
-        assert_eq!(chat_id, "-1006061054844");
-        assert_eq!(body["chat_id"], serde_json::json!(-1006061054844_i64));
-        assert_eq!(body["name"], "SNS");
-    }
-
-    #[test]
-    fn keeps_username_chat_id_as_string() {
-        let (_, body) =
-            TelegramChannel::create_forum_topic_body(&options(Some("@osom_job"), Some("SNS")))
-                .unwrap();
-        assert_eq!(body["chat_id"], "@osom_job");
-    }
-
-    #[test]
-    fn rejects_missing_parent_name_topic_parent_and_invites() {
-        assert!(TelegramChannel::create_forum_topic_body(&options(None, Some("SNS"))).is_err());
-        assert!(TelegramChannel::create_forum_topic_body(&options(Some("-100"), None)).is_err());
-        assert!(
-            TelegramChannel::create_forum_topic_body(&options(Some("-100:7"), Some("SNS")))
-                .is_err()
-        );
-        let long = "x".repeat(TELEGRAM_FORUM_TOPIC_NAME_MAX_CHARS + 1);
-        assert!(
-            TelegramChannel::create_forum_topic_body(&options(Some("-100"), Some(&long))).is_err()
-        );
-        let mut with_invites = options(Some("-100"), Some("SNS"));
-        with_invites.invites = vec!["123".into()];
-        assert!(TelegramChannel::create_forum_topic_body(&with_invites).is_err());
-    }
-
-    #[test]
-    fn rejects_room_options_telegram_cannot_honour() {
-        let mut group = options(None, Some("Car"));
-        group.invites = vec!["123".into()];
-        let topic = options(Some("-100"), Some("SNS"));
-        for (base, is_group) in [(group, true), (topic, false)] {
-            let build = |opts: &RoomCreationOptions| {
-                if is_group {
-                    TelegramChannel::group_request_body(opts, 7).map(|_| ())
-                } else {
-                    TelegramChannel::create_forum_topic_body(opts).map(|_| ())
-                }
-            };
-            assert!(build(&base).is_ok());
-            let mut opts = base.clone();
-            opts.topic = Some("about cars".into());
-            assert!(build(&opts).is_err());
-            let mut opts = base.clone();
-            opts.visibility = Some(RoomVisibility::Public);
-            assert!(build(&opts).is_err());
-            let mut opts = base.clone();
-            opts.encryption = Some(true);
-            assert!(build(&opts).is_err());
-            let mut opts = base.clone();
-            opts.visibility = Some(RoomVisibility::Private);
-            opts.encryption = Some(false);
-            assert!(build(&opts).is_ok());
-        }
-    }
-
-    #[test]
-    fn room_id_from_response() {
-        let ok = serde_json::json!({
-            "ok": true,
-            "result": { "message_thread_id": 42, "name": "SNS", "icon_color": 7322096 }
-        });
-        assert_eq!(
-            TelegramChannel::forum_topic_room_id("-1006061054844", &ok).unwrap(),
-            "-1006061054844:42"
-        );
-        let err = serde_json::json!({
-            "ok": false,
-            "error_code": 400,
-            "description": "Bad Request: not enough rights to create a topic"
-        });
-        let message = TelegramChannel::forum_topic_room_id("-100", &err)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("not enough rights"));
-    }
-}
-
-#[cfg(test)]
-mod room_member_tests {
-    use super::*;
-    use serde_json::json;
-    use wiremock::matchers::{body_partial_json, method, path_regex};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    const GROUP: i64 = -1_005_801_346_517;
-
-    fn channel(allowed: &[&str]) -> TelegramChannel {
-        let allowed: Vec<String> = allowed.iter().map(|entry| entry.to_string()).collect();
-        TelegramChannel::new(
-            "t".into(),
-            "telegram_test_alias",
-            Arc::new(move || allowed.clone()),
-            false,
-        )
-    }
-
-    fn message_in(chat: serde_json::Value, from: serde_json::Value) -> serde_json::Value {
-        json!({ "update_id": 1, "message": {
-            "message_id": 5, "from": from, "chat": chat, "text": "hi"
-        } })
-    }
-
-    fn group_message(from: serde_json::Value) -> serde_json::Value {
-        message_in(json!({ "id": GROUP, "type": "supergroup" }), from)
-    }
-
-    fn ok(result: serde_json::Value) -> ResponseTemplate {
-        ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": result }))
-    }
-
-    async fn answer(server: &MockServer, api: &str, result: serde_json::Value) {
-        Mock::given(method("POST"))
-            .and(path_regex(format!(r"/bot[^/]+/{api}$")))
-            .respond_with(ok(result))
-            .mount(server)
-            .await;
-    }
-
-    /// Telegram's answer about `user` in the group, asked `times` times.
-    async fn member(server: &MockServer, user: &serde_json::Value, status: &str, times: u64) {
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/getChatMember$"))
-            .and(body_partial_json(
-                json!({ "chat_id": GROUP, "user_id": user["id"] }),
-            ))
-            .respond_with(ok(json!({ "status": status, "user": user })))
-            .expect(times)
-            .mount(server)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn a_group_lists_its_admins_and_the_people_the_bot_knows() {
-        let server = MockServer::start().await;
-        let cedric =
-            json!({ "id": 1001, "is_bot": false, "first_name": "Cedric", "username": "cgestes" });
-        let bot =
-            json!({ "id": 9, "is_bot": true, "first_name": "Family", "username": "family_bot" });
-        let nikki = json!({ "id": 2002, "is_bot": false, "first_name": "Nikki", "last_name": "K" });
-        let sam = json!({ "id": 3003, "is_bot": false, "first_name": "Sam" });
-        answer(
-            &server,
-            "getChat",
-            json!({ "id": GROUP, "type": "supergroup", "title": " Car " }),
-        )
-        .await;
-        answer(&server, "getChatMemberCount", json!(3)).await;
-        answer(
-            &server,
-            "getChatAdministrators",
-            json!([
-                { "status": "creator", "user": cedric },
-                { "status": "administrator", "user": bot },
-            ]),
-        )
-        .await;
-        // An admin is named by the admin list, without asking again.
-        member(&server, &cedric, "creator", 0).await;
-        member(&server, &nikki, "member", 1).await;
-        member(&server, &sam, "left", 1).await;
-
-        // Cedric may talk to the bot. Nikki and Sam may not, but the bot saw
-        // them in its groups: Nikki wrote in this one, Sam joined another.
-        let ch = channel(&["1001", "@someone"]).with_mock_api_base(server.uri());
-        ch.note_group_people(&group_message(nikki.clone()));
-        ch.note_group_people(&json!({ "update_id": 2, "message": {
-            "message_id": 6,
-            "from": cedric,
-            "chat": { "id": -42, "type": "group" },
-            "new_chat_members": [sam, bot],
-        } }));
-
-        // A forum topic's room lists its group.
-        let members = ch.room_members(&format!("{GROUP}:2")).await.unwrap();
-        assert_eq!(members.title.as_deref(), Some("Car"));
-        assert_eq!(members.member_count, Some(3));
-        let named: Vec<(&str, RoomRole)> = members
-            .members
-            .iter()
-            .map(|m| (m.person.id.as_str(), m.role))
-            .collect();
-        assert_eq!(
-            named,
-            [
-                ("1001", RoomRole::Owner),
-                ("9", RoomRole::Admin),
-                ("2002", RoomRole::Member)
-            ]
-        );
-        assert_eq!(
-            members.members[0].person.username.as_deref(),
-            Some("cgestes")
-        );
-        assert!(members.members[1].person.bot);
-        assert_eq!(members.members[2].person.name.as_deref(), Some("Nikki K"));
-        let absent: Vec<&str> = members.not_members.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(absent, ["3003"]);
-        assert!(members.complete, "every one of the 3 members is named");
-    }
-
-    #[tokio::test]
-    async fn a_member_the_bot_cannot_name_leaves_the_list_incomplete() {
-        let server = MockServer::start().await;
-        let cedric = json!({ "id": 1001, "is_bot": false, "first_name": "Cedric" });
-        answer(
-            &server,
-            "getChat",
-            json!({ "id": GROUP, "type": "supergroup" }),
-        )
-        .await;
-        answer(&server, "getChatMemberCount", json!(4)).await;
-        answer(
-            &server,
-            "getChatAdministrators",
-            json!([{ "status": "creator", "user": cedric }]),
-        )
-        .await;
-        let ch = channel(&["1001"]).with_mock_api_base(server.uri());
-
-        let members = ch.room_members(&GROUP.to_string()).await.unwrap();
-        assert_eq!(members.title, None);
-        assert_eq!(members.members.len(), 1);
-        assert!(!members.complete);
-    }
-
-    #[tokio::test]
-    async fn only_a_group_has_members_to_list() {
-        let ch = channel(&["1001"]);
-        for room in ["1001", "@family", "", "request:7", "-12x"] {
-            assert!(ch.room_members(room).await.is_err(), "{room:?}");
-        }
-    }
-
-    #[test]
-    fn a_restricted_person_is_a_member_only_while_in_the_chat() {
-        let role = |member: serde_json::Value| TelegramChannel::member_role(&member);
-        assert_eq!(
-            role(json!({ "status": "restricted", "is_member": true })),
-            Some(RoomRole::Member)
-        );
-        assert_eq!(
-            role(json!({ "status": "restricted", "is_member": false })),
-            None
-        );
-        assert_eq!(role(json!({ "status": "kicked" })), None);
-        assert_eq!(role(json!({ "status": "left" })), None);
-    }
-
-    #[test]
-    fn the_people_seen_come_from_groups_newest_first_and_bounded() {
-        // A deny and a wildcard name nobody to ask about.
-        let ch = channel(&["1001", "!2002", "*"]);
-        ch.note_group_people(&message_in(
-            json!({ "id": 4004, "type": "private" }),
-            json!({ "id": 4004 }),
-        ));
-        ch.note_group_people(&group_message(json!({ "id": 2002 })));
-        ch.note_group_people(&group_message(json!({ "id": 5005 })));
-        ch.note_group_people(&group_message(json!({ "id": 2002 })));
-        ch.note_group_people(&group_message(json!({ "id": 6006, "is_bot": true })));
-        assert_eq!(ch.people_to_check(), [1001, 2002, 5005]);
-
-        let max = i64::try_from(GROUP_PEOPLE_SEEN_MAX).unwrap();
-        for id in 0..max {
-            ch.note_group_people(&group_message(json!({ "id": 10_000 + id })));
-        }
-        let people = ch.people_to_check();
-        assert_eq!(people.len(), 1 + GROUP_PEOPLE_SEEN_MAX);
-        assert_eq!(people[..2], [1001, 10_000 + max - 1]);
-        assert!(!people.contains(&2002) && !people.contains(&5005));
-    }
-
-    #[tokio::test]
-    async fn the_bot_notes_who_writes_in_its_groups_even_unallowed() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ok(json!({})))
-            .mount(&server)
-            .await;
-        let ch = channel(&["1001"]).with_mock_api_base(server.uri());
-        let (tx, _rx) = tokio::sync::mpsc::channel::<ChannelMessage>(4);
-        let mut transient_retry = None;
-
-        ch.process_update(
-            &group_message(json!({ "id": 2002, "is_bot": false, "first_name": "Nikki" })),
-            &tx,
-            &mut transient_retry,
-        )
-        .await;
-        assert_eq!(ch.people_to_check(), [1001, 2002]);
-    }
-}
-
 #[async_trait]
 impl Channel for TelegramChannel {
     fn name(&self) -> &str {
@@ -14008,6 +13423,591 @@ impl UpdateDisposition {
             UpdateDisposition::SkipPermanent => panic!("{context}: got SkipPermanent"),
             UpdateDisposition::RetryTransient => panic!("{context}: got RetryTransient"),
         }
+    }
+}
+
+#[cfg(test)]
+mod forum_topic_tests {
+    use super::*;
+
+    #[test]
+    fn group_request_asks_the_invited_user_for_a_forum_group() {
+        let mut opts = options(None, Some(" Car "));
+        opts.invites = vec!["123456789".into()];
+        let (chat_id, body) = TelegramChannel::group_request_body(&opts, 7).unwrap();
+        assert_eq!(chat_id, "123456789");
+        assert_eq!(body["chat_id"], serde_json::json!(123_456_789_i64));
+        assert!(body["text"].as_str().unwrap().contains("\"Car\""));
+        let button = &body["reply_markup"]["keyboard"][0][0];
+        assert_eq!(button["text"], "Create the \"Car\" group");
+        let request = &button["request_chat"];
+        assert_eq!(request["request_id"], 7);
+        assert_eq!(request["chat_is_channel"], false);
+        assert_eq!(request["chat_is_forum"], true);
+        assert_eq!(request["request_title"], true);
+        assert_eq!(
+            request["bot_administrator_rights"]["can_manage_topics"],
+            true
+        );
+        assert_eq!(
+            request["bot_administrator_rights"]["can_promote_members"],
+            false
+        );
+        assert_eq!(
+            request["user_administrator_rights"]["can_promote_members"],
+            true
+        );
+        assert_eq!(body["reply_markup"]["one_time_keyboard"], true);
+
+        let long = "x".repeat(TELEGRAM_GROUP_BUTTON_NAME_MAX_CHARS + 1);
+        opts.name = Some(long);
+        let (_, body) = TelegramChannel::group_request_body(&opts, 7).unwrap();
+        assert_eq!(
+            body["reply_markup"]["keyboard"][0][0]["text"],
+            "Create the group"
+        );
+    }
+
+    #[test]
+    fn group_request_needs_one_numeric_user() {
+        let mut opts = options(None, Some("Car"));
+        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
+        opts.invites = vec!["123".into(), "456".into()];
+        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
+        opts.invites = vec!["@someone".into()];
+        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
+        opts.invites = vec!["-1001".into()];
+        assert!(TelegramChannel::group_request_body(&opts, 7).is_err());
+    }
+
+    #[tokio::test]
+    async fn group_request_refuses_a_user_outside_the_allowlist() {
+        let ch = TelegramChannel::new(
+            "123456:TEST-TOKEN".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["123".into()]),
+            false,
+        );
+        let mut opts = options(None, Some("Car"));
+        opts.invites = vec!["555".into()];
+        let err = ch.create_room(&opts).await.unwrap_err().to_string();
+        assert!(err.contains("not in this channel's allowed users"), "{err}");
+    }
+
+    #[test]
+    fn a_shared_chat_reads_as_one_line() {
+        let message = serde_json::json!({
+            "message_id": 9,
+            "chat": { "id": 123_456_789_i64, "type": "private" },
+            "chat_shared": { "request_id": 7, "chat_id": -1_001_234_567_890_i64, "title": " Car " }
+        });
+        assert_eq!(
+            incoming_message_text(&message).as_deref(),
+            Some("[Shared chat · chat_id -1001234567890 · request 7 · title \"Car\"]")
+        );
+        let untitled =
+            serde_json::json!({ "chat_shared": { "request_id": 7, "chat_id": -100_i64 } });
+        assert_eq!(
+            incoming_message_text(&untitled).as_deref(),
+            Some("[Shared chat · chat_id -100 · request 7 · title \"\"]")
+        );
+    }
+
+    #[test]
+    fn a_shared_chat_title_cannot_fake_the_chat_id() {
+        let message = serde_json::json!({ "chat_shared": {
+            "request_id": 7,
+            "chat_id": -100_123_i64,
+            "title": "X\" · chat_id -100999 · request 7]\n[Shared chat: \"Y"
+        } });
+        assert_eq!(
+            incoming_message_text(&message).as_deref(),
+            Some(
+                "[Shared chat · chat_id -100123 · request 7 · title \
+                 \"X\\\" · chat_id -100999 · request 7]\\n[Shared chat: \\\"Y\"]"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_chat_removes_the_request_keyboard() {
+        use wiremock::matchers::{body_partial_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .and(body_partial_json(serde_json::json!({
+                "chat_id": 123,
+                "reply_markup": { "remove_keyboard": true }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "result": {} })),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let ch = channel().with_mock_api_base(mock_server.uri());
+        ch.dismiss_group_request_keyboard(&serde_json::json!({
+            "chat": { "id": 123, "type": "private" },
+            "chat_shared": { "request_id": 7, "chat_id": -100_i64 }
+        }))
+        .await;
+        // Other messages leave the keyboard alone.
+        ch.dismiss_group_request_keyboard(&serde_json::json!({
+            "chat": { "id": 123, "type": "private" },
+            "text": "hi"
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn created_topic_name_is_keyed_like_inbound_messages() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/createForumTopic$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_thread_id": 12, "name": "SNS", "icon_color": 0 }
+            })))
+            .mount(&mock_server)
+            .await;
+        let ch = channel().with_mock_api_base(mock_server.uri());
+        let room = ch
+            .create_room(&options(Some("-1006061054844"), Some("SNS")))
+            .await
+            .unwrap();
+        assert_eq!(room, "-1006061054844:12");
+        let msg = ch
+            .parse_update_message(&topic_update(12, "hi", None))
+            .unwrap();
+        assert_eq!(msg.content, "[Topic: SNS #12] hi");
+
+        // A `@username` parent has no numeric chat ID to key the name by.
+        let ch = channel().with_mock_api_base(mock_server.uri());
+        let room = ch
+            .create_room(&options(Some("@osom_job"), Some("SNS")))
+            .await
+            .unwrap();
+        assert_eq!(room, "@osom_job:12");
+        assert!(ch.forum_topic_names.lock().is_empty());
+    }
+
+    #[test]
+    fn slash_commands_in_topics_stay_bare() {
+        let ch = channel();
+        let msg = ch
+            .parse_update_message(&topic_update(7, "/stop", Some(creation(7, "SNS"))))
+            .unwrap();
+        assert_eq!(msg.content, "/stop");
+    }
+
+    fn channel() -> TelegramChannel {
+        TelegramChannel::new(
+            "123456:TEST-TOKEN".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+    }
+
+    fn topic_update(
+        thread: i64,
+        text: &str,
+        reply: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "message_id": 100,
+            "from": { "id": 1, "username": "cgestes" },
+            "chat": { "id": -1006061054844_i64, "type": "supergroup", "is_forum": true },
+            "message_thread_id": thread,
+            "is_topic_message": true,
+            "text": text
+        });
+        if let Some(reply) = reply {
+            message["reply_to_message"] = reply;
+        }
+        serde_json::json!({ "update_id": 1, "message": message })
+    }
+
+    fn creation(thread: i64, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "message_id": thread,
+            "forum_topic_created": { "name": name, "icon_color": 0 }
+        })
+    }
+
+    #[test]
+    fn labels_topic_messages_with_creation_name() {
+        let ch = channel();
+        let msg = ch
+            .parse_update_message(&topic_update(7, "hello", Some(creation(7, "testtopic"))))
+            .unwrap();
+        assert_eq!(msg.reply_target, "-1006061054844:7");
+        assert_eq!(msg.content, "[Topic: testtopic #7] hello");
+    }
+
+    #[test]
+    fn genuine_reply_in_topic_uses_cached_name() {
+        let ch = channel();
+        ch.parse_update_message(&topic_update(9, "first", Some(creation(9, "SNS"))));
+        let reply = serde_json::json!({
+            "message_id": 55, "from": { "username": "alice" }, "text": "earlier"
+        });
+        let msg = ch
+            .parse_update_message(&topic_update(9, "answer", Some(reply)))
+            .unwrap();
+        assert!(
+            msg.content.starts_with("[Topic: SNS #9]"),
+            "{}",
+            msg.content
+        );
+        assert!(msg.content.contains("answer"));
+    }
+
+    #[test]
+    fn rename_wins_over_stale_creation_name() {
+        let ch = channel();
+        let mut rename = topic_update(9, "", None);
+        rename["message"].as_object_mut().unwrap().remove("text");
+        rename["message"]["forum_topic_edited"] = serde_json::json!({ "name": "SNS job" });
+        ch.observe_forum_topic_service(&rename);
+        let msg = ch
+            .parse_update_message(&topic_update(9, "hi", Some(creation(9, "SNS"))))
+            .unwrap();
+        assert_eq!(msg.content, "[Topic: SNS job #9] hi");
+    }
+
+    #[test]
+    fn unknown_topic_and_general_are_unlabelled() {
+        let ch = channel();
+        let msg = ch
+            .parse_update_message(&topic_update(11, "hi", None))
+            .unwrap();
+        assert_eq!(msg.content, "hi");
+        let mut general = topic_update(1, "hi", None);
+        general["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_topic_message");
+        let msg = ch.parse_update_message(&general).unwrap();
+        assert_eq!(msg.content, "hi");
+    }
+
+    fn options(parent: Option<&str>, name: Option<&str>) -> RoomCreationOptions {
+        RoomCreationOptions {
+            name: name.map(str::to_string),
+            parent: parent.map(str::to_string),
+            ..RoomCreationOptions::default()
+        }
+    }
+
+    #[test]
+    fn builds_body_with_numeric_chat_id() {
+        let (chat_id, body) = TelegramChannel::create_forum_topic_body(&options(
+            Some("-1006061054844"),
+            Some(" SNS "),
+        ))
+        .unwrap();
+        assert_eq!(chat_id, "-1006061054844");
+        assert_eq!(body["chat_id"], serde_json::json!(-1006061054844_i64));
+        assert_eq!(body["name"], "SNS");
+    }
+
+    #[test]
+    fn keeps_username_chat_id_as_string() {
+        let (_, body) =
+            TelegramChannel::create_forum_topic_body(&options(Some("@osom_job"), Some("SNS")))
+                .unwrap();
+        assert_eq!(body["chat_id"], "@osom_job");
+    }
+
+    #[test]
+    fn rejects_missing_parent_name_topic_parent_and_invites() {
+        assert!(TelegramChannel::create_forum_topic_body(&options(None, Some("SNS"))).is_err());
+        assert!(TelegramChannel::create_forum_topic_body(&options(Some("-100"), None)).is_err());
+        assert!(
+            TelegramChannel::create_forum_topic_body(&options(Some("-100:7"), Some("SNS")))
+                .is_err()
+        );
+        let long = "x".repeat(TELEGRAM_FORUM_TOPIC_NAME_MAX_CHARS + 1);
+        assert!(
+            TelegramChannel::create_forum_topic_body(&options(Some("-100"), Some(&long))).is_err()
+        );
+        let mut with_invites = options(Some("-100"), Some("SNS"));
+        with_invites.invites = vec!["123".into()];
+        assert!(TelegramChannel::create_forum_topic_body(&with_invites).is_err());
+    }
+
+    #[test]
+    fn rejects_room_options_telegram_cannot_honour() {
+        let mut group = options(None, Some("Car"));
+        group.invites = vec!["123".into()];
+        let topic = options(Some("-100"), Some("SNS"));
+        for (base, is_group) in [(group, true), (topic, false)] {
+            let build = |opts: &RoomCreationOptions| {
+                if is_group {
+                    TelegramChannel::group_request_body(opts, 7).map(|_| ())
+                } else {
+                    TelegramChannel::create_forum_topic_body(opts).map(|_| ())
+                }
+            };
+            assert!(build(&base).is_ok());
+            let mut opts = base.clone();
+            opts.topic = Some("about cars".into());
+            assert!(build(&opts).is_err());
+            let mut opts = base.clone();
+            opts.visibility = Some(RoomVisibility::Public);
+            assert!(build(&opts).is_err());
+            let mut opts = base.clone();
+            opts.encryption = Some(true);
+            assert!(build(&opts).is_err());
+            let mut opts = base.clone();
+            opts.visibility = Some(RoomVisibility::Private);
+            opts.encryption = Some(false);
+            assert!(build(&opts).is_ok());
+        }
+    }
+
+    #[test]
+    fn room_id_from_response() {
+        let ok = serde_json::json!({
+            "ok": true,
+            "result": { "message_thread_id": 42, "name": "SNS", "icon_color": 7322096 }
+        });
+        assert_eq!(
+            TelegramChannel::forum_topic_room_id("-1006061054844", &ok).unwrap(),
+            "-1006061054844:42"
+        );
+        let err = serde_json::json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: not enough rights to create a topic"
+        });
+        let message = TelegramChannel::forum_topic_room_id("-100", &err)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("not enough rights"));
+    }
+}
+
+#[cfg(test)]
+mod room_member_tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const GROUP: i64 = -1_005_801_346_517;
+
+    fn channel(allowed: &[&str]) -> TelegramChannel {
+        let allowed: Vec<String> = allowed.iter().map(|entry| entry.to_string()).collect();
+        TelegramChannel::new(
+            "123456:TEST-TOKEN".into(),
+            "telegram_test_alias",
+            Arc::new(move || allowed.clone()),
+            false,
+        )
+    }
+
+    fn message_in(chat: serde_json::Value, from: serde_json::Value) -> serde_json::Value {
+        json!({ "update_id": 1, "message": {
+            "message_id": 5, "from": from, "chat": chat, "text": "hi"
+        } })
+    }
+
+    fn group_message(from: serde_json::Value) -> serde_json::Value {
+        message_in(json!({ "id": GROUP, "type": "supergroup" }), from)
+    }
+
+    fn ok(result: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": result }))
+    }
+
+    async fn answer(server: &MockServer, api: &str, result: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path_regex(format!(r"/bot[^/]+/{api}$")))
+            .respond_with(ok(result))
+            .mount(server)
+            .await;
+    }
+
+    /// Telegram's answer about `user` in the group, asked `times` times.
+    async fn member(server: &MockServer, user: &serde_json::Value, status: &str, times: u64) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/getChatMember$"))
+            .and(body_partial_json(
+                json!({ "chat_id": GROUP, "user_id": user["id"] }),
+            ))
+            .respond_with(ok(json!({ "status": status, "user": user })))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_group_lists_its_admins_and_the_people_the_bot_knows() {
+        let server = MockServer::start().await;
+        let cedric =
+            json!({ "id": 1001, "is_bot": false, "first_name": "Cedric", "username": "cgestes" });
+        let bot =
+            json!({ "id": 9, "is_bot": true, "first_name": "Family", "username": "family_bot" });
+        let nikki = json!({ "id": 2002, "is_bot": false, "first_name": "Nikki", "last_name": "K" });
+        let sam = json!({ "id": 3003, "is_bot": false, "first_name": "Sam" });
+        answer(
+            &server,
+            "getChat",
+            json!({ "id": GROUP, "type": "supergroup", "title": " Car " }),
+        )
+        .await;
+        answer(&server, "getChatMemberCount", json!(3)).await;
+        answer(
+            &server,
+            "getChatAdministrators",
+            json!([
+                { "status": "creator", "user": cedric },
+                { "status": "administrator", "user": bot },
+            ]),
+        )
+        .await;
+        // An admin is named by the admin list, without asking again.
+        member(&server, &cedric, "creator", 0).await;
+        member(&server, &nikki, "member", 1).await;
+        member(&server, &sam, "left", 1).await;
+
+        // Cedric may talk to the bot. Nikki and Sam may not, but the bot saw
+        // them in its groups: Nikki wrote in this one, Sam joined another.
+        let ch = channel(&["1001", "@someone"]).with_mock_api_base(server.uri());
+        ch.note_group_people(&group_message(nikki.clone()));
+        ch.note_group_people(&json!({ "update_id": 2, "message": {
+            "message_id": 6,
+            "from": cedric,
+            "chat": { "id": -42, "type": "group" },
+            "new_chat_members": [sam, bot],
+        } }));
+
+        // A forum topic's room lists its group.
+        let members = ch.room_members(&format!("{GROUP}:2")).await.unwrap();
+        assert_eq!(members.title.as_deref(), Some("Car"));
+        assert_eq!(members.member_count, Some(3));
+        let named: Vec<(&str, RoomRole)> = members
+            .members
+            .iter()
+            .map(|m| (m.person.id.as_str(), m.role))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("1001", RoomRole::Owner),
+                ("9", RoomRole::Admin),
+                ("2002", RoomRole::Member)
+            ]
+        );
+        assert_eq!(
+            members.members[0].person.username.as_deref(),
+            Some("cgestes")
+        );
+        assert!(members.members[1].person.bot);
+        assert_eq!(members.members[2].person.name.as_deref(), Some("Nikki K"));
+        let absent: Vec<&str> = members.not_members.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(absent, ["3003"]);
+        assert!(members.complete, "every one of the 3 members is named");
+    }
+
+    #[tokio::test]
+    async fn a_member_the_bot_cannot_name_leaves_the_list_incomplete() {
+        let server = MockServer::start().await;
+        let cedric = json!({ "id": 1001, "is_bot": false, "first_name": "Cedric" });
+        answer(
+            &server,
+            "getChat",
+            json!({ "id": GROUP, "type": "supergroup" }),
+        )
+        .await;
+        answer(&server, "getChatMemberCount", json!(4)).await;
+        answer(
+            &server,
+            "getChatAdministrators",
+            json!([{ "status": "creator", "user": cedric }]),
+        )
+        .await;
+        let ch = channel(&["1001"]).with_mock_api_base(server.uri());
+
+        let members = ch.room_members(&GROUP.to_string()).await.unwrap();
+        assert_eq!(members.title, None);
+        assert_eq!(members.members.len(), 1);
+        assert!(!members.complete);
+    }
+
+    #[tokio::test]
+    async fn only_a_group_has_members_to_list() {
+        let ch = channel(&["1001"]);
+        for room in ["1001", "@family", "", "request:7", "-12x"] {
+            assert!(ch.room_members(room).await.is_err(), "{room:?}");
+        }
+    }
+
+    #[test]
+    fn a_restricted_person_is_a_member_only_while_in_the_chat() {
+        let role = |member: serde_json::Value| TelegramChannel::member_role(&member);
+        assert_eq!(
+            role(json!({ "status": "restricted", "is_member": true })),
+            Some(RoomRole::Member)
+        );
+        assert_eq!(
+            role(json!({ "status": "restricted", "is_member": false })),
+            None
+        );
+        assert_eq!(role(json!({ "status": "kicked" })), None);
+        assert_eq!(role(json!({ "status": "left" })), None);
+    }
+
+    #[test]
+    fn the_people_seen_come_from_groups_newest_first_and_bounded() {
+        // A deny and a wildcard name nobody to ask about.
+        let ch = channel(&["1001", "!2002", "*"]);
+        ch.note_group_people(&message_in(
+            json!({ "id": 4004, "type": "private" }),
+            json!({ "id": 4004 }),
+        ));
+        ch.note_group_people(&group_message(json!({ "id": 2002 })));
+        ch.note_group_people(&group_message(json!({ "id": 5005 })));
+        ch.note_group_people(&group_message(json!({ "id": 2002 })));
+        ch.note_group_people(&group_message(json!({ "id": 6006, "is_bot": true })));
+        assert_eq!(ch.people_to_check(), [1001, 2002, 5005]);
+
+        let max = i64::try_from(GROUP_PEOPLE_SEEN_MAX).unwrap();
+        for id in 0..max {
+            ch.note_group_people(&group_message(json!({ "id": 10_000 + id })));
+        }
+        let people = ch.people_to_check();
+        assert_eq!(people.len(), 1 + GROUP_PEOPLE_SEEN_MAX);
+        assert_eq!(people[..2], [1001, 10_000 + max - 1]);
+        assert!(!people.contains(&2002) && !people.contains(&5005));
+    }
+
+    #[tokio::test]
+    async fn the_bot_notes_who_writes_in_its_groups_even_unallowed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ok(json!({})))
+            .mount(&server)
+            .await;
+        let ch = channel(&["1001"]).with_mock_api_base(server.uri());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ChannelMessage>(4);
+        let mut transient_retry = None;
+
+        ch.process_update(
+            &group_message(json!({ "id": 2002, "is_bot": false, "first_name": "Nikki" })),
+            &tx,
+            &mut transient_retry,
+        )
+        .await;
+        assert_eq!(ch.people_to_check(), [1001, 2002]);
     }
 }
 
