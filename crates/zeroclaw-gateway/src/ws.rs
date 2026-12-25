@@ -433,6 +433,22 @@ pub async fn handle_ws_chat(
     response
 }
 
+/// Whether a client may name its chat session `id`: a canonical key, or one of
+/// Osom's, `osom.<space>.<chat>`, whose parts are canonical.
+///
+/// Osom's apps have always sent dotted ids, and their conversations are stored
+/// under them (`gw_osom.family.general`). They stay distinct from every other
+/// id wherever a session is owned, stored or cancelled, since those keys keep
+/// the id as it is. Only the memory scope folds the dots, to `osom_...`, a
+/// form no Osom app sends.
+fn is_ws_session_id(id: &str) -> bool {
+    use zeroclaw_api::session_keys::is_canonical_session_key;
+    match id.strip_prefix("osom.") {
+        Some(rest) => rest.split('.').all(is_canonical_session_key),
+        None => is_canonical_session_key(id),
+    }
+}
+
 /// Run the canonical-key + atomic-ownership-claim gate for an incoming
 /// WS connection's session ID. Mirrors the gate used by the RPC `chat`
 /// mode (see `dispatch.rs`).
@@ -460,7 +476,7 @@ fn gate_ws_session_claim(
     agent_alias: &str,
     backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
 ) -> Result<(), serde_json::Value> {
-    if !zeroclaw_api::session_keys::is_canonical_session_key(session_id) {
+    if !is_ws_session_id(session_id) {
         return Err(serde_json::json!({
             "type": "error",
             "code": "INVALID_SESSION_ID",
@@ -1175,7 +1191,7 @@ async fn handle_socket(
     // scope over a persistent memory backend. Reject up front so both paths
     // share one enforcement point.
     if let Some(sid) = requested_session_id.as_deref()
-        && !zeroclaw_api::session_keys::is_canonical_session_key(sid)
+        && !is_ws_session_id(sid)
     {
         let err = serde_json::json!({
             "type": "error",
@@ -1329,7 +1345,7 @@ async fn handle_socket(
                             // `sanitize_session_key` silently fold them
                             // (`alpha.beta` / `alpha/beta` both -> `alpha_beta`),
                             // which would alias distinct ids into one scope.
-                            if !zeroclaw_api::session_keys::is_canonical_session_key(sid) {
+                            if !is_ws_session_id(sid) {
                                 ::zeroclaw_log::record!(
                                     WARN,
                                     ::zeroclaw_log::Event::new(
@@ -8652,6 +8668,80 @@ data: {\"type\":\"message_stop\"}\n\n",
         server.abort();
     }
 
+    /// Osom's apps name their chats `osom.<space>.<chat>`: reopening one over
+    /// the socket brings back the conversation stored under that id.
+    #[tokio::test]
+    async fn an_osom_chat_reopens_with_its_stored_conversation() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = tempfile::TempDir::new().expect("temporary config root");
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("test data directory");
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        let mut agent = AliasedAgentConfig {
+            enabled: true,
+            model_provider: "anthropic.fixture".into(),
+            risk_profile: "fixture".into(),
+            ..Default::default()
+        };
+        agent.memory.backend = MemoryBackendKind::None;
+        config.agents.insert("family".to_string(), agent);
+
+        let backend = zeroclaw_infra::make_session_backend(tmp.path(), "sqlite")
+            .expect("sqlite session backend");
+        let key = "gw_osom.family.general";
+        for message in [
+            zeroclaw_providers::ChatMessage::user("when is the dentist?"),
+            zeroclaw_providers::ChatMessage::assistant("Friday at 9."),
+        ] {
+            backend.append(key, &message).expect("stored turn");
+        }
+        backend
+            .set_session_agent_alias(key, "family")
+            .expect("stored owner");
+        let mut state = crate::api::tests::test_state(config);
+        state.session_backend = Some(backend);
+
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        let scheme = "ws";
+        let (mut socket, _) = connect_async(format!(
+            "{scheme}://{address}/ws/chat?agent=family&session_id=osom.family.general"
+        ))
+        .await
+        .expect("chat WebSocket upgrade");
+        let greeting = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("greeting timeout")
+            .expect("greeting frame")
+            .expect("greeting transport");
+        let json: serde_json::Value =
+            serde_json::from_str(&greeting.into_text().expect("text frame")).expect("JSON frame");
+        assert_eq!(json["type"], "session_start", "{json}");
+        assert_eq!(json["session_id"], "osom.family.general");
+        assert_eq!(json["message_count"], 2, "{json}");
+        server.abort();
+    }
+
     /// A client that supplies no query id must still receive its greeting
     /// without sending a single frame: the gateway mints the identity and
     /// pushes `session_start` as soon as the connection is up. The greeting
@@ -11137,6 +11227,33 @@ data: {\"type\":\"message_stop\"}\n\n",
                 "INVALID_SESSION_ID",
                 "{raw:?} must produce INVALID_SESSION_ID"
             );
+        }
+    }
+
+    #[test]
+    fn gate_accepts_osoms_dotted_ids_and_keeps_their_owner() {
+        let backend = FakeBackend::new();
+        gate_ws_session_claim("osom.family.topic-car", "family", &backend)
+            .expect("an Osom app's chat must open");
+        assert_eq!(
+            backend
+                .get_session_agent_alias("gw_osom.family.topic-car")
+                .unwrap(),
+            Some("family".to_string())
+        );
+        let err = gate_ws_session_claim("osom.family.topic-car", "personal", &backend)
+            .expect_err("another agent must not open it");
+        assert_eq!(err_code(&err), "SESSION_OWNED_BY_OTHER_AGENT");
+
+        for raw in [
+            "osom.",
+            "osom..general",
+            "osom.family.",
+            "osom.family/general",
+        ] {
+            let err = gate_ws_session_claim(raw, "family", &FakeBackend::new())
+                .expect_err(&format!("{raw:?} should be rejected"));
+            assert_eq!(err_code(&err), "INVALID_SESSION_ID", "{raw:?}");
         }
     }
 
